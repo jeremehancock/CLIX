@@ -9,6 +9,8 @@ CLIX is a powerful command-line interface tool that allows you to browse and pla
 ## Features
 
 - Browse and play media directly from your terminal
+- Sign in with Plex: no token hunting, and servers shared with you work too
+- Shows up in Plex's Now Playing and in Tautulli, and saves your resume point and watched status
 - Support for Movies, TV Shows, and Music libraries
 - Download option to allow local playback
 - Fuzzy search functionality for quick media finding
@@ -36,7 +38,7 @@ CLIX is a powerful command-line interface tool that allows you to browse and pla
 ## Requirements
 
 - A Plex Media Server
-- Plex authentication token
+- A Plex account (you sign in from CLIX, no token needed)
 - curl
 - xmlstarlet
 - fzf
@@ -69,15 +71,22 @@ cd CLIX
 chmod +x clix.sh
 ```
 
-## Configuration
+## Signing In
 
-CLIX requires minimal configuration. Edit the script and set these variables at the top:
+There is nothing to configure. The first time you run CLIX:
+
+1. CLIX opens your browser to Plex's sign-in page. Sign in and approve CLIX.
+   - No desktop (for example over SSH)? CLIX shows a short code instead. Go to [plex.tv/link](https://plex.tv/link) on any device and enter it.
+2. Pick your server from the list. Servers friends have shared with you show up too. If you only have one, CLIX picks it for you.
+3. CLIX finds the best way to reach the server (home network first, then over the internet) and remembers everything in `~/.config/clix/config`.
+
+If your server's address changes later, CLIX finds the new one on its own. Use **Switch Server** or **Sign Out** in the main menu (or `-s` and `-o`) at any time.
+
+### Using a token instead
+
+If you prefer the old way, edit the top of the script and fill in both values. CLIX then skips signing in:
 
 ```bash
-###################
-# Server Settings #
-###################
-
 PLEX_URL="http://localhost:32400"  # Your Plex server URL
 PLEX_TOKEN=""                      # Your Plex authentication token
 ```
@@ -98,6 +107,9 @@ To find your Plex token, follow the instructions here: [Finding an authenticatio
 -h		Show help message
 -v		Show version information
 -u		Update to latest version
+-l		Sign in with Plex (again)
+-s		Switch to a different Plex server
+-o		Sign out of Plex
 ```
 
 ### Navigation Controls
@@ -114,6 +126,8 @@ To find your Plex token, follow the instructions here: [Finding an authenticatio
    - Movies
    - TV Shows
    - Music
+   - Downloads
+   - Switch Server / Sign Out (when signed in with Plex)
    - Update
    - Help
    - Quit
