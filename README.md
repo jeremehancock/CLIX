@@ -93,6 +93,14 @@ PLEX_TOKEN=""                      # Your Plex authentication token
 
 To find your Plex token, follow the instructions here: [Finding an authentication token](https://support.plex.tv/articles/204059436-finding-an-authentication-token-x-plex-token/)
 
+This is useful if your Plex server has no internet access, since signing in needs to reach plex.tv.
+
+### Upgrading from a version with a typed-in token
+
+Updating keeps your token, so CLIX works exactly as before. The first time the new version starts, it offers once to switch to Sign in with Plex. If you say yes and signing in works, CLIX removes the token from `clix.sh`. If you say no, it won't ask again; run `./clix.sh -l` whenever you want to switch.
+
+Older versions kept a copy of the previous script in a `backups` folder at every update. Those copies could contain your token, so CLIX now deletes them when it starts and no longer makes them. Updates are still safe: the new version is downloaded and checked before it replaces the old one, and if anything is wrong nothing changes.
+
 ## Usage
 
 ### Basic Usage
@@ -107,7 +115,7 @@ To find your Plex token, follow the instructions here: [Finding an authenticatio
 -h		Show help message
 -v		Show version information
 -u		Update to latest version
--l		Sign in with Plex (again)
+-l		Sign in with Plex (again, or switch from a typed-in token)
 -s		Switch to a different Plex server
 -o		Sign out of Plex
 ```
@@ -148,8 +156,8 @@ CLIX includes a built-in update mechanism that can be triggered in two ways:
 2. Running with the -u flag
 
 When updating:
-- A backup of the current version is automatically created
-- The latest version is downloaded from the repository
+- The latest version is downloaded from the repository and checked before it replaces the current one
+- A token typed into the script is carried over
 - Permissions are preserved
 - Version checking ensures you're always up to date
 
