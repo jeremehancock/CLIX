@@ -46,7 +46,7 @@ PLEX_TOKEN=""
 # Directory Settings #
 ######################
 
-# Resolve the script's own location so downloads, backups and cache do not
+# Resolve the script's own location so downloads and cache do not
 # depend on the directory the user happens to launch CLIX from.
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
@@ -64,7 +64,7 @@ CONFIG_FILE="${CONFIG_DIR}/config"
 ################################### DO NOT EDIT ANYTHING BELOW #########################################
 ########################################################################################################
 
-VERSION="1.5.0"
+VERSION="1.5.1"
 
 PLEX_TV_API="https://plex.tv/api/v2"
 
@@ -442,7 +442,12 @@ account_token_revoked() {
 # Make sure we have a token and server before starting, signing in if needed.
 ensure_credentials() {
     load_credentials
-    [[ "$CREDENTIAL_SOURCE" == "script" ]] && return 0
+    if [[ "$CREDENTIAL_SOURCE" == "script" ]]; then
+        # Either way we end up with working credentials: the new sign-in if
+        # the switch worked, or the typed token if not.
+        offer_sign_in_switch
+        return 0
+    fi
 
     if [[ -z "$PLEX_ACCOUNT_TOKEN" ]]; then
         plex_sign_in || exit 1
@@ -463,7 +468,111 @@ ensure_credentials() {
 
 script_token_notice() {
     echo "Your Plex token is typed into clix.sh, so Sign in with Plex is turned off."
-    echo "To use Sign in with Plex instead, clear PLEX_URL and PLEX_TOKEN at the top of clix.sh."
+    echo "To switch to Sign in with Plex, run: $(script_path) -l"
+}
+
+# The full path of this script file.
+script_path() {
+    echo "${SCRIPT_DIR}/$(basename "${BASH_SOURCE[0]}")"
+}
+
+# People who typed a token into the script are offered Sign in with Plex once.
+# Saying no is remembered so they are never nagged. Nothing is asked when CLIX
+# is not running in a terminal, or when it could not edit its own file anyway.
+offer_sign_in_switch() {
+    [[ -f "${CONFIG_DIR}/keep_typed_token" ]] && return 0
+    [[ -t 0 && -t 1 ]] || return 0
+    [[ -w "$(script_path)" ]] || return 0
+
+    clear
+    echo "-------------------------------------------------------------------------"
+    echo "New in CLIX: Sign in with Plex"
+    echo "-------------------------------------------------------------------------"
+    echo
+    echo "Your Plex token is typed into clix.sh. CLIX can now sign in with your"
+    echo "Plex account instead, then remove the token from clix.sh."
+    echo "Nothing changes unless signing in works."
+    echo
+    echo -n "Switch to Sign in with Plex? [Y/n] "
+    local answer
+    read -r answer
+
+    if [[ "$answer" =~ ^[Nn] ]]; then
+        mkdir -p "$CONFIG_DIR" && chmod 700 "$CONFIG_DIR"
+        : > "${CONFIG_DIR}/keep_typed_token"
+        echo
+        echo "OK. CLIX will keep using the token in clix.sh and won't ask again."
+        echo "To switch later, run: $(script_path) -l"
+        sleep 3
+        return 0
+    fi
+
+    switch_to_sign_in
+}
+
+# Move from a typed token to Sign in with Plex. The script is only edited once
+# signing in has worked; if anything fails, the typed token stays in place.
+switch_to_sign_in() {
+    local typed_url="$PLEX_URL" typed_token="$PLEX_TOKEN"
+
+    # With the typed values set aside, load_credentials reads the saved Sign in
+    # with Plex settings. Another copy of CLIX on this computer may already
+    # have signed in, in which case there is nothing more to do.
+    PLEX_URL=""
+    PLEX_TOKEN=""
+    load_credentials
+
+    local signed_in=false
+    if [[ -n "$PLEX_ACCOUNT_TOKEN" && -n "$PLEX_URL" && -n "$PLEX_TOKEN" ]] && ! account_token_revoked; then
+        echo
+        echo "Using the Plex sign-in already saved on this computer (${PLEX_SERVER_NAME:-your server})."
+        signed_in=true
+    elif plex_sign_in; then
+        signed_in=true
+    fi
+
+    if ! $signed_in; then
+        PLEX_URL="$typed_url"
+        PLEX_TOKEN="$typed_token"
+        CREDENTIAL_SOURCE="script"
+        echo
+        echo "Switching did not finish, so CLIX will keep using the token in clix.sh for now."
+        echo "To try again later, run: $(script_path) -l"
+        sleep 3
+        return 1
+    fi
+
+    set_script_value PLEX_URL "" "$(script_path)"
+    set_script_value PLEX_TOKEN "" "$(script_path)"
+    rm -f "${CONFIG_DIR}/keep_typed_token"
+
+    echo
+    echo "Done. clix.sh no longer contains your Plex token."
+    echo "Plex still accepts that old token until you sign out of the device it"
+    echo "belongs to in Authorized Devices: https://app.plex.tv/desktop/#!/settings/devices/all"
+    echo
+    read -r -p "Press Enter to continue..."
+    return 0
+}
+
+# Versions before 1.5.1 kept a copy of the old script in a "backups" folder
+# at every update. Those copies can hold a typed-in Plex token, and they make
+# it easy to go back to an older, less secure version, so CLIX no longer keeps
+# them. Only CLIX's own *.backup files are deleted; the folder is removed only
+# if nothing else is in it.
+remove_old_backups() {
+    local dir="${SCRIPT_DIR}/backups" file count=0
+    [[ -d "$dir" && -O "$dir" ]] || return 0
+
+    for file in "$dir"/*.backup; do
+        [[ -f "$file" && -O "$file" ]] || continue
+        rm -f -- "$file" && count=$((count + 1))
+    done
+    rmdir "$dir" 2>/dev/null
+
+    if (( count > 0 )); then
+        echo "Removed ${count} old CLIX backup file(s) (they could contain your Plex token)."
+    fi
 }
 
 switch_server() {
@@ -606,19 +715,14 @@ update_script() {
 
     echo -e "Update available: v$VERSION → v$remote_version"
 
-    local script_name backup_dir backup_file target
+    local script_name target
     script_name=$(basename "${BASH_SOURCE[0]}")
     target="${SCRIPT_DIR}/${script_name}"
-    backup_dir="${SCRIPT_DIR}/backups"
-    backup_file="${backup_dir}/${script_name}.v${VERSION}.backup"
-    mkdir -p "$backup_dir"
-    cp "$target" "$backup_file"
 
     echo -n "Do you want to proceed with the update? [y/N] "
     read -r response
     if [[ ! "$response" =~ ^[Yy]$ ]]; then
         echo "Update cancelled."
-        rm -f "$backup_file"
         return 0
     fi
 
@@ -642,8 +746,8 @@ update_script() {
 
     # Carry over a token or URL typed into the old script, if there was one.
     local old_plex_url old_plex_token
-    old_plex_url=$(grep "^PLEX_URL=" "$backup_file" | cut -d'"' -f2)
-    old_plex_token=$(grep "^PLEX_TOKEN=" "$backup_file" | cut -d'"' -f2)
+    old_plex_url=$(grep "^PLEX_URL=" "$target" | cut -d'"' -f2)
+    old_plex_token=$(grep "^PLEX_TOKEN=" "$target" | cut -d'"' -f2)
     [[ -n "$old_plex_url" ]] && set_script_value PLEX_URL "$old_plex_url" "$new_file"
     [[ -n "$old_plex_token" ]] && set_script_value PLEX_TOKEN "$old_plex_token" "$new_file"
 
@@ -653,21 +757,28 @@ update_script() {
     clear_cache
 
     echo -e "Successfully updated script"
-    echo -e "Previous version backed up to $backup_file"
     exit 0
 }
 
 # Set NAME="value" on its line in a script file. Done in bash rather than sed
 # so characters like | & \ in the value cannot break the edit.
+#
+# The new text goes into a fresh file that then replaces the old one. Bash
+# reads a script bit by bit while running it, so editing the running clix.sh
+# in place could confuse it; replacing the file leaves the running copy alone.
 set_script_value() {
-    local name="$1" value="$2" file="$3" line out=""
+    local name="$1" value="$2" file="$3" line out="" tmp
     while IFS= read -r line || [[ -n "$line" ]]; do
         if [[ "$line" == "${name}="* ]]; then
             line="${name}=\"${value}\""
         fi
         out+="${line}"$'\n'
     done < "$file"
-    printf '%s' "$out" > "$file"
+
+    tmp=$(mktemp "${file}.XXXXXX") || return 1
+    printf '%s' "$out" > "$tmp"
+    chmod --reference="$file" "$tmp" 2>/dev/null
+    mv "$tmp" "$file"
 }
 
 display_help() {
@@ -694,7 +805,7 @@ OPTIONS:
     -h          Show this help message
     -v          Show version information
     -u          Update to the latest version
-    -l          Sign in with Plex (again)
+    -l          Sign in with Plex (again, or switch from a typed-in token)
     -s          Switch to a different Plex server
     -o          Sign out of Plex
 
@@ -2134,15 +2245,18 @@ main() {
 
     check_dependencies
     trap remove_header_files EXIT
+    remove_old_backups
 
     case "$action" in
         sign_in)
             load_credentials
             if [[ "$CREDENTIAL_SOURCE" == "script" ]]; then
-                script_token_notice
-                exit 1
+                # Switch from the typed token. If that fails, CLIX carries on
+                # with the typed token, so there is no need to stop.
+                switch_to_sign_in
+            else
+                plex_sign_in || exit 1
             fi
-            plex_sign_in || exit 1
             ;;
         switch_server)
             load_credentials
