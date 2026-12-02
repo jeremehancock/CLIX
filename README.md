@@ -35,6 +35,8 @@ CLIX is a powerful command-line interface tool that allows you to browse and pla
 
 ![Help Screen](https://raw.githubusercontent.com/jeremehancock/CLIX/main/screenshots/help-screen.png "Help Screen")
 
+![Sign In](https://raw.githubusercontent.com/jeremehancock/CLIX/main/screenshots/sign-in.png "Sign in with Plex")
+
 ## Requirements
 
 - A Plex Media Server
