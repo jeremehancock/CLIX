@@ -78,7 +78,7 @@ There is nothing to configure. The first time you run CLIX:
 1. CLIX opens your browser to Plex's sign-in page. Sign in and approve CLIX.
    - No desktop (for example over SSH)? CLIX shows a short code instead. Go to [plex.tv/link](https://plex.tv/link) on any device and enter it.
 2. Pick your server from the list. Servers friends have shared with you show up too. If you only have one, CLIX picks it for you.
-3. CLIX finds the best way to reach the server (home network first, then over the internet) and remembers everything in `~/.config/clix/config`.
+3. CLIX finds the best way to reach the server (home network first, then over the internet; see the [Note](#note) about playing away from home) and remembers everything in `~/.config/clix/config`.
 
 If your server's address changes later, CLIX finds the new one on its own. Use **Switch Server** or **Sign Out** in the main menu (or `-s` and `-o`) at any time.
 
@@ -163,9 +163,11 @@ When updating:
 
 ## Note
 
-CLIX needs to be on the same network as your Plex Media Server to run. 
+CLIX is built for your home network. Away from home, the dependable way is a VPN such as [Tailscale](https://tailscale.com), which puts your computer back on your home network wherever you are.
 
-If you want to connect remotely you will need to use something like [Tailscale](https://tailscale.com) to ensure that CLIX can communicate with your Plex Media Server.
+If you're signed in with Plex and your server has remote access turned on, CLIX will also try that. But it plays the original file without shrinking it, so it needs a fast upload speed at home to play smoothly. The same goes for a server a friend shares with you, which is always reached over the internet.
+
+If you typed a token and server address into the script instead, CLIX only ever uses that address.
 
 ## License
 
