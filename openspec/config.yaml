@@ -1,0 +1,44 @@
+schema: spec-driven
+
+context: |
+  CLIX is a terminal player for Plex, for Linux only. The whole app is one Bash
+  script, clix.sh, using curl, xmlstarlet, fzf, mpv and md5sum. There is no
+  build step or package. It also writes a small Lua script for mpv that reports
+  playback to Plex.
+
+  Merging to main is a release:
+    - Installed copies compare their VERSION with the one in clix.sh on main and
+      offer the update when main's is higher. The install command also
+      downloads clix.sh from main.
+    - Raise VERSION for any change users should receive. Without that, installed
+      copies never see it.
+
+  Hard rules for every change:
+    - Copies already installed update using their own old updater. The first line
+      must stay exactly #!/bin/bash, and VERSION="x.y.z", PLEX_URL="" and
+      PLEX_TOKEN="" must each stay on their own line, starting at the first
+      column, with double quotes. Keep the file named clix.sh at the top of the
+      repo.
+    - PLEX_URL and PLEX_TOKEN are always blank in the repo.
+    - Tokens never go on a command line, in a URL or on screen. Pass them with
+      plex_headers, which writes a private file that curl reads.
+    - Read the config file with config_get. Never source it, since that would
+      run whatever is in it.
+    - Names, addresses and IDs from Plex are untrusted, because friends' shared
+      servers supply them. Check them before using them in a file path, mpv
+      settings or a command.
+    - A token typed into clix.sh by an existing user must keep working.
+    - Replace clix.sh with a new file, never edit it in place. Bash reads a
+      script while running it.
+    - No new required programs without the owner's approval.
+
+rules:
+  proposal:
+    - Say whether the change needs a new VERSION and what happens to people updating from an older one.
+  specs:
+    - Describe what a user would notice, not function names.
+  tasks:
+    - There are no automatic tests. Include running bash -n clix.sh and trying the change in a real terminal.
+    - If signing in or updating changes, test both Sign in with Plex and a typed-in token, using a copy of clix.sh and a temporary XDG_CONFIG_HOME so the owner's real sign-in isn't touched.
+    - Never print the config file, header files or raw plex.tv replies while testing. They contain tokens.
+    - Update README.md and the built-in help together when options, menus or signing in change.
