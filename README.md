@@ -11,6 +11,7 @@ CLIX is a powerful command-line interface tool that allows you to browse and pla
 - Browse and play media directly from your terminal
 - Sign in with Plex: no token hunting, and servers shared with you work too
 - Shows up in Plex's Now Playing and in Tautulli, and saves your resume point and watched status
+- Continue Watching: pick up half-watched movies and episodes where you left off, or go straight to a show's next episode
 - Support for Movies, TV Shows, and Music libraries
 - Download option to allow local playback
 - Fuzzy search functionality for quick media finding
@@ -133,6 +134,7 @@ Older versions kept a copy of the previous script in a `backups` folder at every
 ### Menu Structure
 
 1. Main Menu
+   - Continue Watching
    - Movies
    - TV Shows
    - Music
@@ -148,8 +150,22 @@ Older versions kept a copy of the previous script in a `backups` folder at every
 
 3. Media Selection
    - Movies: Browse and select movie
-   - TV Shows: Select show → season → episode
+   - TV Shows: Select show → season → episode (the show's next episode is listed above its seasons)
    - Music: Select artist → album → track
+
+### Resuming
+
+**Continue Watching** in the main menu lists half-watched movies and episodes, and the next episode of shows you are following, from all your libraries.
+
+Anything with a saved position offers these choices, wherever you open it:
+
+- **Resume from ...** streams it from where you stopped, in CLIX or any other Plex app
+- **Resume Local File from ...** does the same with your downloaded copy, if you have one
+- **Play from Plex (from the beginning)** and **Play Local File (from the beginning)** start over
+
+All of them save your position to Plex as you watch, so you can switch between streaming and a downloaded copy. They also show up in Now Playing and Tautulli. Files played from the **Downloads** menu start from the beginning and don't save a position.
+
+Plex only keeps positions for music in libraries with **Store track progress** turned on, which is meant for things like audiobooks.
 
 ## Updates
 

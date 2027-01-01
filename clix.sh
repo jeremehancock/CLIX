@@ -64,7 +64,7 @@ CONFIG_FILE="${CONFIG_DIR}/config"
 ################################### DO NOT EDIT ANYTHING BELOW #########################################
 ########################################################################################################
 
-VERSION="1.5.3"
+VERSION="1.6.0"
 
 PLEX_TV_API="https://plex.tv/api/v2"
 
@@ -818,6 +818,7 @@ NAVIGATION:
 
 MENU STRUCTURE:
     1. Main Menu
+        - Continue Watching
         - Movies
         - TV Shows
         - Music
@@ -837,7 +838,21 @@ MENU STRUCTURE:
     3. Media Selection
         Movies: Select movie from list
         TV Shows: Select show → season → episode
+                  (the show's next episode is listed above its seasons)
         Music: Select artist → album → track
+
+RESUMING:
+    Continue Watching lists half-watched movies and episodes, and the
+    next episode of shows you are following, from all your libraries.
+
+    Anything with a saved position offers "Resume from ...", wherever
+    you open it, next to "Play from Plex (from the beginning)". If you
+    have downloaded it, "Resume Local File from ..." plays your copy
+    instead. Your position is saved to Plex either way. Files played from
+    the Downloads menu start from the beginning and don't save a position.
+
+    Music only has saved positions in libraries with "Store track
+    progress" turned on in Plex, such as audiobooks.
 
 SIGNING IN:
     The first time you run CLIX it opens your browser so you can sign
@@ -1449,13 +1464,105 @@ get_episodes() {
         sel -t -m "//Video" -v "concat(@index, '. ', @title, '|', @ratingKey)" -n
 }
 
+# Turn a position in milliseconds into 42:10 or 1:30:00. Prints nothing and
+# returns 1 when there is no usable position.
+#
+# The digits-only check comes first on purpose: Bash can run commands hidden in
+# text that is used as a number, and a shared server supplies these values.
+format_time() {
+    [[ "$1" =~ ^[0-9]{1,12}$ ]] || return 1
+    # 10# keeps a leading zero from being read as an octal number.
+    local total=$((10#$1 / 1000))
+    (( total > 0 )) || return 1
+
+    if (( total >= 3600 )); then
+        printf '%d:%02d:%02d' $((total / 3600)) $((total % 3600 / 60)) $((total % 60))
+    else
+        printf '%d:%02d' $((total / 60)) $((total % 60))
+    fi
+}
+
+# Describe how far in a title is, for the end of a menu row.
+# Usage: progress_label <position> <length>   (both in milliseconds)
+progress_label() {
+    local position length
+    if ! position=$(format_time "$1"); then
+        echo "[next up]"
+    elif length=$(format_time "$2"); then
+        echo "[${position} / ${length}]"
+    else
+        echo "[${position}]"
+    fi
+}
+
+# How every list of episodes that isn't inside a season names them, as XPath.
+# A missing season or episode number becomes 00.
+EPISODE_CODE="concat('S', format-number(concat('0', @parentIndex), '00'), 'E', format-number(concat('0', @index), '00'), ' - ', @title)"
+
+# List half-watched titles and next episodes from every library, as
+# "title  [progress]|type:ID" rows. Never cached, so it is right after watching.
+# Returns 1 if the server didn't answer.
+get_continue_watching() {
+    local response status
+    response=$(curl -sf -m 15 -H @"$(plex_headers)" \
+        "${PLEX_URL}/hubs/continueWatching?X-Plex-Container-Start=0&X-Plex-Container-Size=100")
+    status=$?
+
+    # Servers too old for this list answer with an error page, which curl -f
+    # reports as 22. Their On Deck list is the closest thing.
+    if (( status == 22 )); then
+        response=$(curl -sf -m 15 -H @"$(plex_headers)" "${PLEX_URL}/library/onDeck")
+        status=$?
+    fi
+    (( status == 0 )) || return 1
+
+    # The name comes last because it is the only field that can contain a |.
+    local type key position length name
+    while IFS='|' read -r type key position length name; do
+        [[ "$key" =~ ^[0-9]+$ ]] || continue
+        printf '%s  %s|%s:%s\n' "$name" "$(progress_label "$position" "$length")" "$type" "$key"
+    done < <(echo "$response" | xmlstarlet sel -t \
+        -m "//Video[@type='movie' or @type='episode']" \
+        -v "concat(@type, '|', @ratingKey, '|', @viewOffset, '|', @duration, '|')" \
+        --if "@type='episode'" -v "concat(@grandparentTitle, ' - ', ${EPISODE_CODE})" \
+        --else -v "concat(@title, ' (', @year, ')')" -b \
+        -n 2>/dev/null | sed 's/&amp;/\&/g')
+}
+
+# The next episode of one show as a "title|episode:ID" row, or nothing if Plex
+# has none. Never cached, for the same reason as above.
+get_next_episode() {
+    local show_key="$1"
+    local response
+    response=$(curl -sf -m 15 -H @"$(plex_headers)" \
+        "${PLEX_URL}/library/metadata/${show_key}?includeOnDeck=1") || return 1
+
+    local key position length name
+    IFS='|' read -r key position length name < <(echo "$response" | xmlstarlet sel -t \
+        -m "(//OnDeck/Video)[1]" \
+        -v "concat(@ratingKey, '|', @viewOffset, '|', @duration, '|', ${EPISODE_CODE})" \
+        -n 2>/dev/null | sed 's/&amp;/\&/g')
+    [[ "$key" =~ ^[0-9]+$ ]] || return 1
+
+    local progress=""
+    format_time "$position" > /dev/null && progress="  $(progress_label "$position" "$length")"
+    printf 'Next episode: %s%s|episode:%s\n' "$name" "$progress" "$key"
+}
+
+# Play a title and report it to Plex.
+# Usage: play_media <ID> <type> <title> [start in seconds] [downloaded file]
+# With a downloaded file, mpv opens that instead of streaming from Plex.
 play_media() {
     local media_key="$1"
     local media_type="$2"
     local title="$3"
+    local start_seconds="${4:-0}"
+    local local_file="${5:-}"
 
     local media_url
-    if ! media_url=$(get_stream_url "$media_key" "$media_type"); then
+    if [[ -n "$local_file" ]]; then
+        media_url="$local_file"
+    elif ! media_url=$(get_stream_url "$media_key" "$media_type"); then
         echo "Error: Could not retrieve stream URL."
         read -r -p "Press Enter to continue..."
         return 1
@@ -1464,14 +1571,30 @@ play_media() {
     # These two values go into mpv's settings file below. Plex item numbers are
     # always digits, and a server address never contains quotes, commas or
     # spaces; anything else (for example from a tampered shared server) could
-    # sneak extra settings into mpv, so refuse it.
+    # sneak extra settings into mpv, so refuse it. A downloaded file needs
+    # nothing from the server, so it still plays, just without reporting.
+    local can_report=true
     if [[ ! "$media_key" =~ ^[0-9]+$ ]] || [[ "$PLEX_URL" =~ [\",[:space:]] ]]; then
+        can_report=false
+    fi
+    if [[ "$can_report" == false && -z "$local_file" ]]; then
         echo "Error: The server sent an unexpected item ID or address, so CLIX will not play it."
         read -r -p "Press Enter to continue..."
         return 1
     fi
 
     echo "Playing $media_type: $title"
+
+    # mpv can be set to remember positions itself. Turn that off here, or it
+    # would override the choice between resuming and starting over.
+    local -a mpv_options=(--title="$title" --no-resume-playback)
+    (( start_seconds > 0 )) && mpv_options+=(--start="$start_seconds")
+
+    if [[ "$can_report" == false ]]; then
+        mpv "${mpv_options[@]}" "$media_url"
+        clear
+        return 0
+    fi
 
     # Everything secret goes in a private settings file that mpv loads with
     # --include, so the token stays out of the process list. The file also
@@ -1487,13 +1610,14 @@ play_media() {
     header_list=$(paste -sd, "$timeline_headers")
     (
         umask 077
-        printf 'http-header-fields="%s"\n' "$header_list"
+        # Only streaming needs the token to fetch the video.
+        [[ -z "$local_file" ]] && printf 'http-header-fields="%s"\n' "$header_list"
         printf 'script="%s"\n' "$timeline_script"
         printf 'script-opts="clix-headers=%s,clix-url=%s,clix-key=%s"\n' \
             "$timeline_headers" "$PLEX_URL" "$media_key"
     ) > "$mpv_settings"
 
-    mpv --include="$mpv_settings" --title="$title" "$media_url"
+    mpv --include="$mpv_settings" "${mpv_options[@]}" "$media_url"
 
     rm -f "$mpv_settings" "$timeline_headers"
     clear
@@ -1517,7 +1641,7 @@ if opts.url == "" or opts.key == "" or opts.headers == "" then
     return
 end
 
-local last_pos = 0
+local last_pos = nil
 local last_duration = 0
 local stopped = false
 
@@ -1530,8 +1654,10 @@ end)
 
 local function send(state, wait)
     if stopped then return end
-    -- Wait until the file has loaded and mpv knows how long it is.
-    if state ~= "stopped" and last_duration == 0 then return end
+    -- Wait until the file has loaded and mpv knows how long it is and where
+    -- it is. This goes for "stopped" too: if the file never loaded, reporting
+    -- 0:00 would wipe the position saved in Plex.
+    if not last_pos or last_duration == 0 then return end
     if state == "stopped" then stopped = true end
 
     local url = string.format(
@@ -1856,7 +1982,7 @@ handle_media() {
 
             # Keep original name for display
             display_title="${show_title} - S${season_num}E${episode_num} - ${episode_title}"
-            display_title="${display_title//&amp;/&}"
+            display_title=$(sed 's/&amp;/\&/g' <<< "$display_title")
 
             # Create safe versions for filesystem
             local show_title_safe season_folder_safe episode_title_safe
@@ -1887,24 +2013,41 @@ handle_media() {
     local_file=$(check_local_file "$media_type" "$formatted_title" "$check_path")
 
     local action_prompt="Select Action for: $display_title"
-    local action_options="Play from Plex\nDownload"
+    # Plex only sends a position for titles that were stopped partway. For music
+    # that means libraries with "Store track progress" turned on.
+    local position resume_time resume_seconds=0 from_start=""
+    position=$(echo "$response" | xmlstarlet sel -t -v "(//Video | //Track)[1]/@viewOffset" 2>/dev/null)
+    if resume_time=$(format_time "$position"); then
+        resume_seconds=$((10#$position / 1000))
+        # Next to a Resume choice, say that the plain ones start over.
+        from_start=" (from the beginning)"
+    fi
+
+    local action_options="Play from Plex${from_start}\nDownload"
+    [[ -n "$resume_time" ]] && action_options="Resume from ${resume_time}\n${action_options}"
 
     if [[ -n "$local_file" ]]; then
-        action_options="Play Local File\n${action_options}"
+        action_options="Play Local File${from_start}\n${action_options}"
+        [[ -n "$resume_time" ]] && action_options="Resume Local File from ${resume_time}\n${action_options}"
     fi
 
     local action
     action=$(echo -e "${action_options}\nCancel" | fzf_menu --reverse --header="$action_prompt" --prompt="Choose action > ")
 
     case "$action" in
-        "Play Local File")
+        "Resume Local File from "*)
             clear
-            if [[ -n "$local_file" ]]; then
-                mpv --title="$display_title" "$local_file"
-                clear
-            fi
+            play_media "$media_key" "$media_type" "$display_title" "$resume_seconds" "$local_file"
             ;;
-        "Play from Plex")
+        "Play Local File"*)
+            clear
+            play_media "$media_key" "$media_type" "$display_title" 0 "$local_file"
+            ;;
+        "Resume from "*)
+            clear
+            play_media "$media_key" "$media_type" "$display_title" "$resume_seconds"
+            ;;
+        "Play from Plex"*)
             clear
             play_media "$media_key" "$media_type" "$display_title"
             ;;
@@ -1949,6 +2092,32 @@ pick_item() {
 
     PICKED_ID="${choice%%$'\t'*}"
     PICKED_TITLE="${choice#*$'\t'}"
+}
+
+continue_watching_menu() {
+    while true; do
+        local items message=""
+        if ! items=$(get_continue_watching); then
+            message="Could not get the list from your Plex server"
+        elif [[ -z "$items" ]]; then
+            message="Nothing in progress"
+        fi
+
+        if [[ -n "$message" ]]; then
+            echo "< Go back" | fzf_menu --reverse --header="$message" --disabled
+            clear
+            return
+        fi
+
+        if ! pick_item "$items" "Continue Watching" "Search Continue Watching > "; then
+            clear
+            return
+        fi
+
+        # Each ID looks like movie:123. Take the progress back off the title,
+        # since a movie's title is also how its downloaded copy is found.
+        handle_media "${PICKED_ID#*:}" "${PICKED_ID%%:*}" "${PICKED_TITLE%  \[*}"
+    done
 }
 
 select_media() {
@@ -2061,12 +2230,20 @@ select_media() {
                     local show_key="$PICKED_ID"
 
                     while true; do
-                        local seasons
+                        local seasons next_episode
                         seasons=$(get_seasons "$show_key")
+                        next_episode=$(get_next_episode "$show_key") &&
+                            seasons="${next_episode}"$'\n'"${seasons}"
 
                         if ! pick_item "$seasons" "TV Show: $chosen_show
 Select Season" "Search Seasons > "; then
                             break
+                        fi
+
+                        # Only the next episode's ID has a type in front.
+                        if [[ "$PICKED_ID" == episode:* ]]; then
+                            handle_media "${PICKED_ID#episode:}" "episode" "$PICKED_TITLE"
+                            continue
                         fi
 
                         local chosen_season="$PICKED_TITLE"
@@ -2185,7 +2362,7 @@ Select Track" "Search Tracks > "; then
 
 main_menu() {
     local choice
-    local items="Movies\nTV Shows\nMusic\nDownloads\n----------\n"
+    local items="Continue Watching\nMovies\nTV Shows\nMusic\nDownloads\n----------\n"
     if [[ "$CREDENTIAL_SOURCE" == "config" ]]; then
         items+="Switch Server\nSign Out\n"
     fi
@@ -2206,6 +2383,7 @@ main_menu() {
     fi
 
     case "$choice" in
+        "Continue Watching") continue_watching_menu ;;
         Movies) select_media "movie" ;;
         "TV Shows") select_media "show" ;;
         Music) select_media "music" ;;
