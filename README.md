@@ -126,8 +126,8 @@ Older versions kept a copy of the previous script in a `backups` folder at every
 
 - `↑/↓` - Move up/down in menus
 - `Enter` - Select current item
-- `ESC` - Go back to previous menu
-- `Ctrl+C` - Exit the program
+- `ESC` - Go back to previous menu, or quit from the main menu
+- `Ctrl+C` - Quit CLIX from any menu, or stop what is playing
 - Type to search - Fuzzy finding in any menu
 
 ### Menu Structure

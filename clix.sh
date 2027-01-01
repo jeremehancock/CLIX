@@ -64,7 +64,7 @@ CONFIG_FILE="${CONFIG_DIR}/config"
 ################################### DO NOT EDIT ANYTHING BELOW #########################################
 ########################################################################################################
 
-VERSION="1.5.2"
+VERSION="1.5.3"
 
 PLEX_TV_API="https://plex.tv/api/v2"
 
@@ -358,7 +358,7 @@ choose_server() {
                         echo "${id}|${name} (shared with you)"
                     fi
                  done <<< "$servers" |
-                 fzf --reverse --delimiter='|' --with-nth=2 \
+                 fzf_menu --reverse --delimiter='|' --with-nth=2 \
                      --header="Select your Plex server" --prompt="Search Servers > ")
         server_id=$(cut -d'|' -f1 <<< "$choice")
     fi
@@ -812,8 +812,8 @@ OPTIONS:
 NAVIGATION:
     ↑/↓         Move up/down in menus
     Enter       Select current item
-    ESC         Go back to previous menu
-    Ctrl+C      Exit the program or Exit from Music track
+    ESC         Go back to previous menu, or quit from the main menu
+    Ctrl+C      Quit CLIX from any menu, or stop what is playing
     Type to search   Fuzzy finding in any menu
 
 MENU STRUCTURE:
@@ -965,10 +965,31 @@ check_plex_credentials() {
     esac
 }
 
+# Every menu goes through here, so ESC and Ctrl+C work the same everywhere.
+# ESC prints nothing, which callers treat as "go back". Ctrl+C quits CLIX.
+#
+# fzf gives both keys the same exit code, so --expect makes it print the key
+# on a first line of its own, which is blank for Enter. Menus run in a subshell
+# (a child copy of this script) where "exit" would only end the copy, so Ctrl+C
+# signals the main script instead. main sets what happens on that signal.
+fzf_menu() {
+    local output status
+    output=$(fzf --expect=ctrl-c "$@")
+    status=$?
+
+    if [[ "${output%%$'\n'*}" == "ctrl-c" ]]; then
+        kill -USR1 $$
+        return 130
+    fi
+
+    [[ "$output" == *$'\n'* ]] && printf '%s\n' "${output#*$'\n'}"
+    return "$status"
+}
+
 downloads_menu() {
     while true; do
         local choice
-        choice=$(echo -e "Movies\nTV Shows\nMusic" | fzf --reverse --header="Downloads Menu" --prompt="Search Downloads > ")
+        choice=$(echo -e "Movies\nTV Shows\nMusic" | fzf_menu --reverse --header="Downloads Menu" --prompt="Search Downloads > ")
 
         case "$choice" in
             Movies) list_downloaded_movies ;;
@@ -981,7 +1002,7 @@ downloads_menu() {
 
 list_downloaded_movies() {
     if [ ! -d "$MOVIES_DIR" ] || [ -z "$(ls -A "$MOVIES_DIR")" ]; then
-        echo -e "< Go back" | fzf --reverse --header="No downloaded movies found" --disabled
+        echo -e "< Go back" | fzf_menu --reverse --header="No downloaded movies found" --disabled
         clear
         return
     fi
@@ -1002,7 +1023,7 @@ list_downloaded_movies() {
         done <<< "$movies"
 
         local chosen_display
-        chosen_display=$(echo -e "$display_movies" | sed '/^$/d' | fzf --reverse --header="Select Downloaded Movie" --prompt="Search Downloaded Movies > ")
+        chosen_display=$(echo -e "$display_movies" | sed '/^$/d' | fzf_menu --reverse --header="Select Downloaded Movie" --prompt="Search Downloaded Movies > ")
 
         if [[ -z "$chosen_display" ]]; then
             break
@@ -1017,7 +1038,7 @@ list_downloaded_movies() {
 
 list_downloaded_shows() {
     if [ ! -d "$SHOWS_DIR" ] || [ -z "$(ls -A "$SHOWS_DIR")" ]; then
-        echo -e "< Go back" | fzf --reverse --header="No downloaded TV shows found" --disabled
+        echo -e "< Go back" | fzf_menu --reverse --header="No downloaded TV shows found" --disabled
         clear
         return
     fi
@@ -1037,7 +1058,7 @@ list_downloaded_shows() {
         done <<< "$shows"
 
         local chosen_show_display
-        chosen_show_display=$(echo -e "$display_shows" | sed '/^$/d' | fzf --reverse --header="Select Downloaded TV Show" --prompt="Search Downloaded TV Shows > ")
+        chosen_show_display=$(echo -e "$display_shows" | sed '/^$/d' | fzf_menu --reverse --header="Select Downloaded TV Show" --prompt="Search Downloaded TV Shows > ")
 
         if [[ -z "$chosen_show_display" ]]; then
             break
@@ -1050,7 +1071,7 @@ list_downloaded_shows() {
             seasons=$(find "$SHOWS_DIR/$original_show" -mindepth 1 -maxdepth 1 -type d -exec basename {} \; | sort -V)
 
             if [[ -z "$seasons" ]]; then
-                echo -e "< Go back" | fzf --reverse --header="No seasons found" --disabled
+                echo -e "< Go back" | fzf_menu --reverse --header="No seasons found" --disabled
                 clear
                 break
             fi
@@ -1064,7 +1085,7 @@ list_downloaded_shows() {
             done <<< "$seasons"
 
             local chosen_season_display
-            chosen_season_display=$(echo -e "$display_seasons" | sed '/^$/d' | fzf --reverse --header="TV Show: $chosen_show_display
+            chosen_season_display=$(echo -e "$display_seasons" | sed '/^$/d' | fzf_menu --reverse --header="TV Show: $chosen_show_display
 Select Downloaded Season" --prompt="Search Downloaded Seasons > ")
 
             if [[ -z "$chosen_season_display" ]]; then
@@ -1078,7 +1099,7 @@ Select Downloaded Season" --prompt="Search Downloaded Seasons > ")
                 episodes=$(find "$SHOWS_DIR/$original_show/$original_season" -type f -exec basename {} \; | sort -V)
 
                 if [[ -z "$episodes" ]]; then
-                    echo -e "< Go back" | fzf --reverse --header="No episodes found" --disabled
+                    echo -e "< Go back" | fzf_menu --reverse --header="No episodes found" --disabled
                     clear
                     break
                 fi
@@ -1107,7 +1128,7 @@ Select Downloaded Season" --prompt="Search Downloaded Seasons > ")
                 done <<< "$episodes"
 
                 local chosen_display
-                chosen_display=$(echo -e "$display_episodes" | sed '/^$/d' | fzf --reverse --header="TV Show: $chosen_show_display
+                chosen_display=$(echo -e "$display_episodes" | sed '/^$/d' | fzf_menu --reverse --header="TV Show: $chosen_show_display
 Season: $chosen_season_display
 Select Downloaded Episode" --prompt="Search Downloaded Episodes > ")
 
@@ -1134,7 +1155,7 @@ Select Downloaded Episode" --prompt="Search Downloaded Episodes > ")
 
 list_downloaded_music() {
     if [ ! -d "$MUSIC_DIR" ] || [ -z "$(ls -A "$MUSIC_DIR")" ]; then
-        echo -e "< Go back" | fzf --reverse --header="No downloaded music found" --disabled
+        echo -e "< Go back" | fzf_menu --reverse --header="No downloaded music found" --disabled
         clear
         return
     fi
@@ -1153,7 +1174,7 @@ list_downloaded_music() {
         done <<< "$artists"
 
         local chosen_artist_display
-        chosen_artist_display=$(echo -e "$display_artists" | sed '/^$/d' | fzf --reverse --header="Select Downloaded Artist" --prompt="Search Downloaded Artists > ")
+        chosen_artist_display=$(echo -e "$display_artists" | sed '/^$/d' | fzf_menu --reverse --header="Select Downloaded Artist" --prompt="Search Downloaded Artists > ")
 
         if [[ -z "$chosen_artist_display" ]]; then
             break
@@ -1166,7 +1187,7 @@ list_downloaded_music() {
             albums=$(find "$MUSIC_DIR/$original_artist" -mindepth 1 -maxdepth 1 -type d -exec basename {} \; | sort)
 
             if [[ -z "$albums" ]]; then
-                echo -e "< Go back" | fzf --reverse --header="No albums found" --disabled
+                echo -e "< Go back" | fzf_menu --reverse --header="No albums found" --disabled
                 clear
                 break
             fi
@@ -1181,7 +1202,7 @@ list_downloaded_music() {
             done <<< "$albums"
 
             local chosen_album_display
-            chosen_album_display=$(echo -e "$display_albums" | sed '/^$/d' | fzf --reverse --header="Artist: $chosen_artist_display
+            chosen_album_display=$(echo -e "$display_albums" | sed '/^$/d' | fzf_menu --reverse --header="Artist: $chosen_artist_display
 Select Downloaded Album" --prompt="Search Downloaded Albums > ")
 
             if [[ -z "$chosen_album_display" ]]; then
@@ -1195,7 +1216,7 @@ Select Downloaded Album" --prompt="Search Downloaded Albums > ")
                 tracks=$(find "$MUSIC_DIR/$original_artist/$original_album" -type f -exec basename {} \; | sort -V)
 
                 if [[ -z "$tracks" ]]; then
-                    echo -e "< Go back" | fzf --reverse --header="No tracks found" --disabled
+                    echo -e "< Go back" | fzf_menu --reverse --header="No tracks found" --disabled
                     clear
                     break
                 fi
@@ -1223,7 +1244,7 @@ Select Downloaded Album" --prompt="Search Downloaded Albums > ")
                 done <<< "$tracks"
 
                 local chosen_track_display
-                chosen_track_display=$(echo -e "$display_tracks" | sed '/^$/d' | fzf --reverse --header="Artist: $chosen_artist_display
+                chosen_track_display=$(echo -e "$display_tracks" | sed '/^$/d' | fzf_menu --reverse --header="Artist: $chosen_artist_display
 Album: $chosen_album_display
 Select Downloaded Track" --prompt="Search Downloaded Tracks > ")
 
@@ -1873,7 +1894,7 @@ handle_media() {
     fi
 
     local action
-    action=$(echo -e "${action_options}\nCancel" | fzf --reverse --header="$action_prompt" --prompt="Choose action > ")
+    action=$(echo -e "${action_options}\nCancel" | fzf_menu --reverse --header="$action_prompt" --prompt="Choose action > ")
 
     case "$action" in
         "Play Local File")
@@ -1922,7 +1943,7 @@ pick_item() {
 
     # The ID is everything after the last |, since a title can contain one too.
     choice=$(LC_ALL=C sed -E 's/^(.*)\|([^|]*)$/\2\t\1/' <<< "$rows" |
-             fzf --reverse --delimiter='\t' --with-nth=2.. \
+             fzf_menu --reverse --delimiter='\t' --with-nth=2.. \
                  --header="$header" --prompt="$prompt")
     [[ -z "$choice" ]] && return 1
 
@@ -1964,7 +1985,7 @@ select_media() {
                     movies=$(get_library_contents "$lib_key")
 
                     if [[ "$movies" == "EMPTY_LIBRARY" ]]; then
-                        echo -e "< Go back" | fzf --reverse --header="Library Empty" --disabled
+                        echo -e "< Go back" | fzf_menu --reverse --header="Library Empty" --disabled
                         clear
                         if [[ $lib_count -eq 1 ]]; then
                             return 1
@@ -2019,7 +2040,7 @@ select_media() {
                     shows=$(get_library_contents "$lib_key")
 
                     if [[ "$shows" == "EMPTY_LIBRARY" ]]; then
-                        echo -e "< Go back" | fzf --reverse --header="Library Empty" --disabled
+                        echo -e "< Go back" | fzf_menu --reverse --header="Library Empty" --disabled
                         clear
                         if [[ $lib_count -eq 1 ]]; then
                             return 1
@@ -2102,7 +2123,7 @@ Select Episode" "Search Episodes > "; then
                     artists=$(get_library_contents "$lib_key")
 
                     if [[ "$artists" == "EMPTY_LIBRARY" ]]; then
-                        echo -e "< Go back" | fzf --reverse --header="Library Empty" --disabled
+                        echo -e "< Go back" | fzf_menu --reverse --header="Library Empty" --disabled
                         clear
                         if [[ $lib_count -eq 1 ]]; then
                             return 1
@@ -2173,10 +2194,14 @@ main_menu() {
     local header="Select Media Type"
     [[ -n "$PLEX_SERVER_NAME" ]] && header="Server: ${PLEX_SERVER_NAME} | Select Media Type"
 
-    choice=$(echo -e "$items" | fzf --reverse --header="$header" --prompt="Search Menu > ")
+    choice=$(echo -e "$items" | fzf_menu --reverse --header="$header" --prompt="Search Menu > ")
+    local status=$?
 
+    # There is no menu to go back to from here, so ESC quits. Pressing Enter on
+    # a search with no matches also picks nothing, but should not quit.
     if [[ -z "$choice" ]]; then
         clear
+        [[ $status -eq 130 ]] && exit 0
         return
     fi
 
@@ -2248,6 +2273,8 @@ main() {
 
     check_dependencies
     trap remove_header_files EXIT
+    # Sent by fzf_menu when Ctrl+C is pressed in a menu.
+    trap 'clear; exit 130' USR1
     remove_old_backups
 
     case "$action" in
