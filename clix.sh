@@ -64,7 +64,7 @@ CONFIG_FILE="${CONFIG_DIR}/config"
 ################################### DO NOT EDIT ANYTHING BELOW #########################################
 ########################################################################################################
 
-VERSION="1.5.1"
+VERSION="1.5.2"
 
 PLEX_TV_API="https://plex.tv/api/v2"
 
@@ -1321,7 +1321,12 @@ get_library_contents() {
         if [[ "$first_item_type" == "Video" ]]; then
             current_items=$(echo "$response" | xmlstarlet sel -t -m "//Video" -v "concat(@title, ' (', @year, ')|', @ratingKey)" -n | sed 's/&amp;/\&/g')
         elif [[ "$first_item_type" == "Directory" ]]; then
-            current_items=$(echo "$response" | xmlstarlet sel -t -m "//Directory" -v "concat(@title, '|', @ratingKey)" -n | sed 's/&amp;/\&/g')
+            # Shows get their year, so two with the same name can be told apart.
+            # Skip it when the title already has it. Artists have no year.
+            current_items=$(echo "$response" | xmlstarlet sel -t -m "//Directory" \
+                -v "@title" \
+                --if "@year and not(contains(@title, concat('(', @year, ')')))" -v "concat(' (', @year, ')')" -b \
+                -v "concat('|', @ratingKey)" -n | sed 's/&amp;/\&/g')
         else
             echo "EMPTY_LIBRARY"
             return 0
@@ -1702,6 +1707,9 @@ safe_join_path() {
     printf '%s' "$result"
 }
 
+# Find the downloaded copy of a title, if there is one. Names go through the
+# same sanitize_name as in download_media, so a title with a colon or quotes
+# still matches the file it was saved as.
 check_local_file() {
     local media_type="$1"
     local title="$2"
@@ -1715,7 +1723,7 @@ check_local_file() {
 
             # Convert title to use asterisks for filesystem matching
             local safe_title
-            safe_title=$(echo "$title" | tr '/' '*')
+            safe_title=$(echo "$title" | tr '/' '*' | sanitize_name)
 
             if [[ -d "$search_dir" ]]; then
                 if [[ "$safe_title" =~ ^(.+)[[:space:]]-[[:space:]]S([0-9]+)E([0-9]+)[[:space:]]-[[:space:]] ]]; then
@@ -1736,7 +1744,7 @@ check_local_file() {
         movie)
             search_dir="${MOVIES_DIR}"
             local safe_title
-            safe_title=$(echo "$title" | tr '/' '*')
+            safe_title=$(echo "$title" | tr '/' '*' | sanitize_name)
 
             while IFS= read -r -d $'\0' file; do
                 local basename_file basename_no_ext
@@ -1761,20 +1769,15 @@ check_local_file() {
                     track_num=$(printf "%02d" "${BASH_REMATCH[1]}")
                     track_name="${BASH_REMATCH[2]}"
 
-                    # Use the safe versions for filesystem operations
-                    local artist_safe album_safe track_name_safe
-                    artist_safe=$(echo "${path_parts[0]}" | tr '/' '*')
-                    album_safe=$(echo "${path_parts[1]}" | tr '/' '*')
-                    track_name_safe=$(echo "$track_name" | tr '/' '*')
+                    local safe_name
+                    safe_name=$(echo "${path_parts[0]} - ${path_parts[1]} - ${track_num} - ${track_name}" |
+                                tr '/' '*' | sanitize_name)
 
                     while IFS= read -r -d $'\0' file; do
-                        local basename_file escaped_artist escaped_album escaped_track_name
+                        local basename_file
                         basename_file=$(basename "$file")
-                        escaped_artist=$(echo "$artist_safe" | sed 's/[.[\*^$()+?{|]/\\&/g')
-                        escaped_album=$(echo "$album_safe" | sed 's/[.[\*^$()+?{|]/\\&/g')
-                        escaped_track_name=$(echo "$track_name_safe" | sed 's/[.[\*^$()+?{|]/\\&/g')
 
-                        if [[ "$basename_file" =~ ^${escaped_artist}[[:space:]]-[[:space:]]${escaped_album}[[:space:]]-[[:space:]]${track_num}[[:space:]]-[[:space:]]${escaped_track_name}\..+ ]]; then
+                        if [[ "${basename_file%.*}" == "$safe_name" ]]; then
                             found_file="$file"
                             break
                         fi
@@ -1894,13 +1897,46 @@ handle_media() {
     esac
 }
 
+# List the libraries of one type (movie, show or artist) as "title|key" rows.
+# The type is the last field, so a library's name can't be mistaken for it.
+get_libraries_of_type() {
+    local wanted="$1" row
+    while IFS= read -r row; do
+        [[ "${row##*|}" == "$wanted" ]] || continue
+        row="${row%|*}"
+        printf '%s|%s\n' "${row#*|}" "${row%%|*}"
+    done < <(get_libraries)
+}
+
+# Show "title|ID" rows in a menu and remember which one was picked.
+# Sets PICKED_ID and PICKED_TITLE, or returns 1 if nothing was picked.
+#
+# The ID travels with its row, hidden in front of the title. Looking the title
+# up again afterwards would go wrong for titles with characters like * or [ ],
+# and for two items with the same name.
+pick_item() {
+    local rows="$1" header="$2" prompt="$3"
+    local choice
+    PICKED_ID=""
+    PICKED_TITLE=""
+
+    # The ID is everything after the last |, since a title can contain one too.
+    choice=$(LC_ALL=C sed -E 's/^(.*)\|([^|]*)$/\2\t\1/' <<< "$rows" |
+             fzf --reverse --delimiter='\t' --with-nth=2.. \
+                 --header="$header" --prompt="$prompt")
+    [[ -z "$choice" ]] && return 1
+
+    PICKED_ID="${choice%%$'\t'*}"
+    PICKED_TITLE="${choice#*$'\t'}"
+}
+
 select_media() {
     local library_type="$1"
 
     case "$library_type" in
         movie)
             local libraries
-            libraries=$(get_libraries | grep "movie")
+            libraries=$(get_libraries_of_type "movie")
 
             if [[ -z "$libraries" ]]; then
                 echo "No movie libraries found."
@@ -1911,20 +1947,16 @@ select_media() {
             lib_count=$(echo "$libraries" | wc -l)
 
             while true; do
-                local chosen_library
                 local lib_key
 
                 if [[ $lib_count -eq 1 ]]; then
-                    chosen_library=$(echo "$libraries" | cut -d'|' -f2)
-                    lib_key=$(echo "$libraries" | cut -d'|' -f1)
+                    lib_key="${libraries##*|}"
                 else
-                    chosen_library=$(echo "$libraries" | cut -d'|' -f2 | fzf --reverse --header="Select Movie Library" --prompt="Search Movie Libraries > ")
-
-                    if [[ -z "$chosen_library" ]]; then
+                    if ! pick_item "$libraries" "Select Movie Library" "Search Movie Libraries > "; then
                         return 1
                     fi
 
-                    lib_key=$(echo "$libraries" | grep "|${chosen_library}|" | cut -d'|' -f1)
+                    lib_key="$PICKED_ID"
                 fi
 
                 while true; do
@@ -1941,10 +1973,7 @@ select_media() {
                         fi
                     fi
 
-                    local chosen_movie
-                    chosen_movie=$(echo "$movies" | cut -d'|' -f1 | fzf --reverse --header="Select Movie" --prompt="Search Movies > ")
-
-                    if [[ -z "$chosen_movie" ]]; then
+                    if ! pick_item "$movies" "Select Movie" "Search Movies > "; then
                         if [[ $lib_count -eq 1 ]]; then
                             return 1
                         else
@@ -1952,8 +1981,8 @@ select_media() {
                         fi
                     fi
 
-                    local movie_key
-                    movie_key=$(echo "$movies" | grep "^${chosen_movie}|" | cut -d'|' -f2)
+                    local chosen_movie="$PICKED_TITLE"
+                    local movie_key="$PICKED_ID"
 
                     handle_media "$movie_key" "movie" "$chosen_movie"
                 done
@@ -1962,7 +1991,7 @@ select_media() {
 
         show)
             local libraries
-            libraries=$(get_libraries | grep "show")
+            libraries=$(get_libraries_of_type "show")
 
             if [[ -z "$libraries" ]]; then
                 echo "No TV show libraries found."
@@ -1973,20 +2002,16 @@ select_media() {
             lib_count=$(echo "$libraries" | wc -l)
 
             while true; do
-                local chosen_library
                 local lib_key
 
                 if [[ $lib_count -eq 1 ]]; then
-                    chosen_library=$(echo "$libraries" | cut -d'|' -f2)
-                    lib_key=$(echo "$libraries" | cut -d'|' -f1)
+                    lib_key="${libraries##*|}"
                 else
-                    chosen_library=$(echo "$libraries" | cut -d'|' -f2 | fzf --reverse --header="Select TV Show Library" --prompt="Search TV Show Libraries > ")
-
-                    if [[ -z "$chosen_library" ]]; then
+                    if ! pick_item "$libraries" "Select TV Show Library" "Search TV Show Libraries > "; then
                         return 1
                     fi
 
-                    lib_key=$(echo "$libraries" | grep "|${chosen_library}|" | cut -d'|' -f1)
+                    lib_key="$PICKED_ID"
                 fi
 
                 while true; do
@@ -2003,10 +2028,7 @@ select_media() {
                         fi
                     fi
 
-                    local chosen_show
-                    chosen_show=$(echo "$shows" | cut -d'|' -f1 | fzf --reverse --header="Select TV Show" --prompt="Search TV Shows > ")
-
-                    if [[ -z "$chosen_show" ]]; then
+                    if ! pick_item "$shows" "Select TV Show" "Search TV Shows > "; then
                         if [[ $lib_count -eq 1 ]]; then
                             return 1
                         else
@@ -2014,39 +2036,33 @@ select_media() {
                         fi
                     fi
 
-                    local show_key
-                    show_key=$(echo "$shows" | grep "^${chosen_show}|" | cut -d'|' -f2)
+                    local chosen_show="$PICKED_TITLE"
+                    local show_key="$PICKED_ID"
 
                     while true; do
                         local seasons
                         seasons=$(get_seasons "$show_key")
 
-                        local chosen_season
-                        chosen_season=$(echo "$seasons" | cut -d'|' -f1 | fzf --reverse --header="TV Show: $chosen_show
-Select Season" --prompt="Search Seasons > ")
-
-                        if [[ -z "$chosen_season" ]]; then
+                        if ! pick_item "$seasons" "TV Show: $chosen_show
+Select Season" "Search Seasons > "; then
                             break
                         fi
 
-                        local season_key
-                        season_key=$(echo "$seasons" | grep "^${chosen_season}|" | cut -d'|' -f2)
+                        local chosen_season="$PICKED_TITLE"
+                        local season_key="$PICKED_ID"
 
                         while true; do
                             local episodes
                             episodes=$(get_episodes "$season_key")
 
-                            local chosen_episode
-                            chosen_episode=$(echo "$episodes" | cut -d'|' -f1 | fzf --reverse --header="TV Show: $chosen_show
+                            if ! pick_item "$episodes" "TV Show: $chosen_show
 Season: $chosen_season
-Select Episode" --prompt="Search Episodes > ")
-
-                            if [[ -z "$chosen_episode" ]]; then
+Select Episode" "Search Episodes > "; then
                                 break
                             fi
 
-                            local episode_key
-                            episode_key=$(echo "$episodes" | grep "^${chosen_episode}|" | cut -d'|' -f2)
+                            local chosen_episode="$PICKED_TITLE"
+                            local episode_key="$PICKED_ID"
 
                             local episode_title="$chosen_show - $chosen_season - $chosen_episode"
                             handle_media "$episode_key" "episode" "$episode_title"
@@ -2058,7 +2074,7 @@ Select Episode" --prompt="Search Episodes > ")
 
         music)
             local libraries
-            libraries=$(get_libraries | grep "artist")
+            libraries=$(get_libraries_of_type "artist")
 
             if [[ -z "$libraries" ]]; then
                 echo "No music libraries found."
@@ -2069,20 +2085,16 @@ Select Episode" --prompt="Search Episodes > ")
             lib_count=$(echo "$libraries" | wc -l)
 
             while true; do
-                local chosen_library
                 local lib_key
 
                 if [[ $lib_count -eq 1 ]]; then
-                    chosen_library=$(echo "$libraries" | cut -d'|' -f2)
-                    lib_key=$(echo "$libraries" | cut -d'|' -f1)
+                    lib_key="${libraries##*|}"
                 else
-                    chosen_library=$(echo "$libraries" | cut -d'|' -f2 | fzf --reverse --header="Select Music Library" --prompt="Search Music Libraries > ")
-
-                    if [[ -z "$chosen_library" ]]; then
+                    if ! pick_item "$libraries" "Select Music Library" "Search Music Libraries > "; then
                         return 1
                     fi
 
-                    lib_key=$(echo "$libraries" | grep "|${chosen_library}|" | cut -d'|' -f1)
+                    lib_key="$PICKED_ID"
                 fi
 
                 while true; do
@@ -2099,10 +2111,7 @@ Select Episode" --prompt="Search Episodes > ")
                         fi
                     fi
 
-                    local chosen_artist
-                    chosen_artist=$(echo "$artists" | cut -d'|' -f1 | fzf --reverse --header="Select Artist" --prompt="Search Artists > ")
-
-                    if [[ -z "$chosen_artist" ]]; then
+                    if ! pick_item "$artists" "Select Artist" "Search Artists > "; then
                         if [[ $lib_count -eq 1 ]]; then
                             return 1
                         else
@@ -2110,39 +2119,33 @@ Select Episode" --prompt="Search Episodes > ")
                         fi
                     fi
 
-                    local artist_key
-                    artist_key=$(echo "$artists" | grep "^${chosen_artist}|" | cut -d'|' -f2)
+                    local chosen_artist="$PICKED_TITLE"
+                    local artist_key="$PICKED_ID"
 
                     while true; do
                         local albums
                         albums=$(get_albums "$artist_key")
 
-                        local chosen_album
-                        chosen_album=$(echo "$albums" | cut -d'|' -f1 | fzf --reverse --header="Artist: $chosen_artist
-Select Album" --prompt="Search Albums > ")
-
-                        if [[ -z "$chosen_album" ]]; then
+                        if ! pick_item "$albums" "Artist: $chosen_artist
+Select Album" "Search Albums > "; then
                             break
                         fi
 
-                        local album_key
-                        album_key=$(echo "$albums" | grep "^${chosen_album}|" | cut -d'|' -f2)
+                        local chosen_album="$PICKED_TITLE"
+                        local album_key="$PICKED_ID"
 
                         while true; do
                             local tracks
                             tracks=$(get_tracks "$album_key")
 
-                            local chosen_track
-                            chosen_track=$(echo "$tracks" | cut -d'|' -f1 | fzf --reverse --header="Artist: $chosen_artist
+                            if ! pick_item "$tracks" "Artist: $chosen_artist
 Album: $chosen_album
-Select Track" --prompt="Search Tracks > ")
-
-                            if [[ -z "$chosen_track" ]]; then
+Select Track" "Search Tracks > "; then
                                 break
                             fi
 
-                            local track_key
-                            track_key=$(echo "$tracks" | grep "^${chosen_track}|" | cut -d'|' -f2)
+                            local chosen_track="$PICKED_TITLE"
+                            local track_key="$PICKED_ID"
 
                             local track_title="$chosen_track"
                             handle_media "$track_key" "music" "$track_title"
