@@ -28,6 +28,8 @@ CLIX is a powerful command-line interface tool that allows you to browse and pla
 
 ![Main Menu](https://raw.githubusercontent.com/jeremehancock/CLIX/main/screenshots/main.png "Main Menu")
 
+![Continue Watching](https://raw.githubusercontent.com/jeremehancock/CLIX/main/screenshots/continue-watching.png "Continue Watching")
+
 ![Movies Menu](https://raw.githubusercontent.com/jeremehancock/CLIX/main/screenshots/movies.png "Movies Menu")
 
 ![TV Shows Menu](https://raw.githubusercontent.com/jeremehancock/CLIX/main/screenshots/tv.png "TV Shows Menu")
