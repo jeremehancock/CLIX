@@ -56,6 +56,10 @@ SHOWS_DIR="${DOWNLOAD_BASE_DIR}/shows"
 MUSIC_DIR="${DOWNLOAD_BASE_DIR}/music"
 CACHE_DIR="/tmp/clix_cache_$(id -u)"
 
+# Small text files that remember which Plex title each download is, and how far
+# in you are. The name starts with a dot so it stays out of the way.
+RECORDS_DIR="${DOWNLOAD_BASE_DIR}/.clix"
+
 # Where Sign in with Plex saves your sign-in and chosen server.
 CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/clix"
 CONFIG_FILE="${CONFIG_DIR}/config"
@@ -64,7 +68,7 @@ CONFIG_FILE="${CONFIG_DIR}/config"
 ################################### DO NOT EDIT ANYTHING BELOW #########################################
 ########################################################################################################
 
-VERSION="1.6.0"
+VERSION="1.7.0"
 
 PLEX_TV_API="https://plex.tv/api/v2"
 
@@ -76,16 +80,27 @@ PLEX_ACCOUNT_TOKEN=""
 PLEX_SERVER_ID=""
 PLEX_SERVER_NAME=""
 
+# Whose Plex account this is, so a position watched offline is never sent to
+# someone else's. Empty until plex.tv has told us.
+PLEX_ACCOUNT_ID=""
+
+# True when the server could not be reached, which leaves only the downloads.
+OFFLINE=false
+
 #############################
 # Sign in with Plex helpers #
 #############################
 
-# Read one value from the config file. The file is parsed rather than sourced
-# so nothing in it can ever run as code.
+# Read one value from a file of KEY="value" lines. The file is parsed rather
+# than sourced so nothing in it can ever run as code.
+file_get() {
+    local file="$1" key="$2"
+    [[ -f "$file" ]] || return 0
+    sed -n "s/^${key}=\"\(.*\)\"\$/\1/p" "$file" | tail -n 1
+}
+
 config_get() {
-    local key="$1"
-    [[ -f "$CONFIG_FILE" ]] || return 0
-    sed -n "s/^${key}=\"\(.*\)\"\$/\1/p" "$CONFIG_FILE" | tail -n 1
+    file_get "$CONFIG_FILE" "$1"
 }
 
 # Write the current sign-in state to the config file, readable only by the user.
@@ -103,7 +118,7 @@ save_config() {
     local key value
     {
         echo "# CLIX settings, written by CLIX. Use ./clix.sh -o to sign out."
-        for key in PLEX_ACCOUNT_TOKEN PLEX_SERVER_ID PLEX_SERVER_NAME PLEX_URL PLEX_TOKEN; do
+        for key in PLEX_ACCOUNT_TOKEN PLEX_ACCOUNT_ID PLEX_SERVER_ID PLEX_SERVER_NAME PLEX_URL PLEX_TOKEN; do
             value="${!key}"
             printf '%s="%s"\n' "$key" "${value//[$'\n\r']/}"
         done
@@ -119,11 +134,19 @@ load_credentials() {
     if [[ -n "$PLEX_TOKEN" ]]; then
         CREDENTIAL_SOURCE="script"
         PLEX_URL="${PLEX_URL:-http://localhost:32400}"
+        # The server tells us its ID once we connect.
+        PLEX_SERVER_ID=""
+        PLEX_SERVER_NAME=""
+        # There is no account to ask about, so tell typed tokens apart by a
+        # one-way fingerprint. The token can't be worked out from it.
+        PLEX_ACCOUNT_ID="typed-$(printf '%s' "$PLEX_TOKEN" | md5sum | cut -d' ' -f1)"
         return 0
     fi
 
     CREDENTIAL_SOURCE="config"
     PLEX_ACCOUNT_TOKEN=$(config_get PLEX_ACCOUNT_TOKEN)
+    PLEX_ACCOUNT_ID=$(config_get PLEX_ACCOUNT_ID)
+    [[ "$PLEX_ACCOUNT_ID" =~ ^[0-9]+$ ]] || PLEX_ACCOUNT_ID=""
     PLEX_SERVER_ID=$(config_get PLEX_SERVER_ID)
     PLEX_SERVER_NAME=$(config_get PLEX_SERVER_NAME)
     PLEX_URL=$(config_get PLEX_URL)
@@ -276,17 +299,23 @@ plex_sign_in() {
     fi
 
     PLEX_ACCOUNT_TOKEN="$token"
+    PLEX_ACCOUNT_ID=""
     save_config
+    fetch_account
     echo
     echo "Signed in to Plex."
     choose_server
 }
 
-# Is this address a working Plex server we can use with this token?
+# Is this the address of the server we want? Comparing its ID matters away from
+# home, where a Wi-Fi login page or somebody else's Plex server can answer at
+# the same address.
+# Usage: server_responds <address> <token> <server ID>
 server_responds() {
-    local url="$1" token="$2" code
-    code=$(curl -s -m 4 -o /dev/null -w '%{http_code}' -H @"$(plex_headers "$token" probe)" "${url}/identity")
-    [[ "$code" == "200" ]]
+    local url="$1" token="$2" server_id="$3" answer
+    answer=$(curl -s -m 4 -H @"$(plex_headers "$token" probe)" "${url}/identity" |
+        xml_value "/MediaContainer/@machineIdentifier")
+    [[ -n "$answer" && "$answer" == "$server_id" ]]
 }
 
 is_safe_server_url() {
@@ -405,7 +434,7 @@ choose_server() {
     local candidate found=""
     while read -r candidate; do
         [[ -z "$candidate" ]] && continue
-        if server_responds "$candidate" "$server_token"; then
+        if server_responds "$candidate" "$server_token" "$server_id"; then
             found="$candidate"
             break
         fi
@@ -433,10 +462,35 @@ choose_server() {
 # not enough. Only a clear "not authorized" counts: if plex.tv cannot be
 # reached (no internet, plex.tv down) CLIX carries on with the home server.
 account_token_revoked() {
-    local code
-    code=$(curl -s -o /dev/null -m 5 -w '%{http_code}' \
+    fetch_account
+    [[ $? -eq 2 ]]
+}
+
+# Ask plex.tv which account we are signed in to, and remember its number.
+# Returns 0 if it answered, 1 if it could not be reached, 2 if the sign-in is
+# no longer valid.
+fetch_account() {
+    local reply code id
+    reply=$(curl -s -m 5 -w '\n%{http_code}' -H "Accept: application/xml" \
         -H @"$(plex_headers "$PLEX_ACCOUNT_TOKEN" plextv)" "${PLEX_TV_API}/user")
-    [[ "$code" == "401" ]]
+    code="${reply##*$'\n'}"
+
+    [[ "$code" == "401" ]] && return 2
+    [[ "$code" == "200" ]] || return 1
+
+    id=$(xml_value "/user/@id" <<< "${reply%$'\n'*}")
+    if [[ "$id" =~ ^[0-9]+$ && "$id" != "$PLEX_ACCOUNT_ID" ]]; then
+        PLEX_ACCOUNT_ID="$id"
+        save_config
+    fi
+    return 0
+}
+
+sign_in_again() {
+    echo "CLIX is no longer signed in to your Plex account"
+    echo "(for example, it was removed from Authorized Devices). Please sign in again."
+    sleep 3
+    plex_sign_in || exit 1
 }
 
 # Make sure we have a token and server before starting, signing in if needed.
@@ -452,10 +506,7 @@ ensure_credentials() {
     if [[ -z "$PLEX_ACCOUNT_TOKEN" ]]; then
         plex_sign_in || exit 1
     elif account_token_revoked; then
-        echo "CLIX is no longer signed in to your Plex account"
-        echo "(for example, it was removed from Authorized Devices). Please sign in again."
-        sleep 3
-        plex_sign_in || exit 1
+        sign_in_again
     elif [[ -z "$PLEX_URL" || -z "$PLEX_TOKEN" ]]; then
         choose_server
         case $? in
@@ -534,7 +585,7 @@ switch_to_sign_in() {
     if ! $signed_in; then
         PLEX_URL="$typed_url"
         PLEX_TOKEN="$typed_token"
-        CREDENTIAL_SOURCE="script"
+        load_credentials
         echo
         echo "Switching did not finish, so CLIX will keep using the token in clix.sh for now."
         echo "To try again later, run: $(script_path) -l"
@@ -604,6 +655,7 @@ sign_out() {
     fi
 
     PLEX_ACCOUNT_TOKEN=""
+    PLEX_ACCOUNT_ID=""
     PLEX_SERVER_ID=""
     PLEX_SERVER_NAME=""
     PLEX_URL=""
@@ -829,6 +881,9 @@ MENU STRUCTURE:
         - Help
         - Quit
 
+        If your server can't be reached, there is a shorter menu
+        with Downloads, Try Again, Help and Quit
+
     2. Library Selection
         → Select your preferred library
 
@@ -848,11 +903,29 @@ RESUMING:
     Anything with a saved position offers "Resume from ...", wherever
     you open it, next to "Play from Plex (from the beginning)". If you
     have downloaded it, "Resume Local File from ..." plays your copy
-    instead. Your position is saved to Plex either way. Files played from
-    the Downloads menu start from the beginning and don't save a position.
+    instead. Your position is saved to Plex either way.
+
+    The Downloads menu offers the same for your downloaded files. A file
+    downloaded before CLIX 1.7.0 starts from the beginning there until you
+    open its title once from Movies, TV Shows or Continue Watching.
 
     Music only has saved positions in libraries with "Store track
     progress" turned on in Plex, such as audiobooks.
+
+WATCHING OFFLINE:
+    Download what you want to watch before you go. If CLIX can't reach
+    your server it still opens, and your files play from Downloads.
+
+    CLIX keeps your position in movies and episodes on this computer, so
+    you can stop and resume while offline. The next time it connects to
+    your server, it sends the position to Plex. If you watched to the
+    end, the title is marked as watched.
+
+    The most recent viewing wins. If you watched the same title in
+    another Plex app after you watched it offline, Plex keeps the
+    position from that app and CLIX drops its own.
+
+    Songs and audiobooks don't keep a position while offline.
 
 SIGNING IN:
     The first time you run CLIX it opens your browser so you can sign
@@ -887,21 +960,30 @@ check_dependencies() {
 
 # Try the current server address and token.
 # Returns 0 if they work, 1 if the server cannot be reached, 2 if the token is refused.
+# Only a clear "no" from the server counts as refused. Anything else that isn't
+# a proper answer, such as a hotel's Wi-Fi login page, counts as not reached.
 test_plex_connection() {
     if [[ -z "$PLEX_URL" ]] || [[ -z "$PLEX_TOKEN" ]]; then
         return 2
     fi
 
-    local basic_response
-    basic_response=$(curl -s -m 10 "${PLEX_URL}/identity")
-    [[ -z "$basic_response" ]] && return 1
-
-    local auth_response
-    auth_response=$(curl -s -m 10 -H @"$(plex_headers)" "${PLEX_URL}/library/sections")
-
-    if ! echo "$auth_response" | xmlstarlet sel -t -v "/MediaContainer" &>/dev/null; then
-        return 2
+    local server_id
+    server_id=$(curl -s -m 10 "${PLEX_URL}/identity" | xml_value "/MediaContainer/@machineIdentifier")
+    [[ -z "$server_id" ]] && return 1
+    if [[ "$CREDENTIAL_SOURCE" == "script" ]]; then
+        PLEX_SERVER_ID="$server_id"
+    elif [[ "$server_id" != "$PLEX_SERVER_ID" ]]; then
+        # A different Plex server is at this address, so don't send it our token.
+        return 1
     fi
+
+    local auth_response auth_code
+    auth_response=$(curl -s -m 10 -w '\n%{http_code}' -H @"$(plex_headers)" "${PLEX_URL}/library/sections")
+    auth_code="${auth_response##*$'\n'}"
+    auth_response="${auth_response%$'\n'*}"
+
+    [[ "$auth_code" == "401" || "$auth_code" == "403" ]] && return 2
+    [[ "$(xml_value "count(/MediaContainer)" <<< "$auth_response")" == "1" ]] || return 1
 
     local server_info
     server_info=$(curl -s -m 10 -H @"$(plex_headers)" "${PLEX_URL}/")
@@ -921,7 +1003,10 @@ test_plex_connection() {
     return 0
 }
 
+# Connect to the server, fixing what we can. If it can't be reached, OFFLINE is
+# set and CLIX carries on with only the downloads.
 check_plex_credentials() {
+    OFFLINE=false
     echo "Checking Plex server connection..."
 
     local rc
@@ -956,7 +1041,9 @@ check_plex_credentials() {
             sleep 2
             ;;
         1)
-            echo "Error: Could not connect to Plex server at ${PLEX_URL}"
+            OFFLINE=true
+            echo
+            echo "Could not connect to Plex server at ${PLEX_URL}"
             echo "Please check if:"
             echo "1. The Plex server is running"
             echo "2. Your network connection is working"
@@ -965,7 +1052,9 @@ check_plex_credentials() {
             else
                 echo "3. You picked the right server (run ./clix.sh -s to choose another)"
             fi
-            exit 1
+            echo
+            echo "You can still watch your downloads."
+            sleep 3
             ;;
         *)
             echo "Error: Invalid Plex token or unauthorized access"
@@ -999,6 +1088,264 @@ fzf_menu() {
 
     [[ "$output" == *$'\n'* ]] && printf '%s\n' "${output#*$'\n'}"
     return "$status"
+}
+
+####################
+# Download records #
+####################
+
+# Where CLIX keeps what it knows about a downloaded file. "link" says which
+# Plex title it is. "position" says how far in this account is, and whether
+# Plex knows that yet. The name is a fingerprint of the file's place in the
+# downloads folder, so odd characters in titles don't matter.
+# Usage: record_path <downloaded file> <link|position>
+record_path() {
+    local file="${1#"${DOWNLOAD_BASE_DIR}"/}" id
+    id=$(printf '%s' "$file" | tr -s '/' | md5sum | cut -d' ' -f1)
+    if [[ "$2" == "position" ]]; then
+        printf '%s/%s.%s.position' "$RECORDS_DIR" "$id" "${PLEX_ACCOUNT_ID:-unknown}"
+    else
+        printf '%s/%s.link' "$RECORDS_DIR" "$id"
+    fi
+}
+
+# Print KEY="value" lines. Line breaks are removed, as in save_config.
+# Usage: record_lines <KEY> <value> [<KEY> <value>...]
+record_lines() {
+    while (( $# >= 2 )); do
+        printf '%s="%s"\n' "$1" "${2//[$'\n\r']/}"
+        shift 2
+    done
+}
+
+# Save stdin as a record. It is written beside the old one and then swapped in,
+# so a power cut can't leave half a file.
+save_record() {
+    local record="$1" tmp
+    mkdir -p "$RECORDS_DIR" && tmp=$(mktemp "${RECORDS_DIR}/tmp.XXXXXX") || return 1
+    cat > "$tmp" && mv "$tmp" "$record"
+}
+
+# Get a title's details from Plex, never from the cache.
+# Returns 1 if the server didn't answer, 2 if it has no such title.
+get_title_details() {
+    local status
+    curl -sf -m 5 -H @"$(plex_headers)" "${PLEX_URL}/library/metadata/${1}"
+    status=$?
+    (( status == 0 )) && return 0
+    (( status == 22 )) && return 2
+    return 1
+}
+
+# Read one detail of a title from Plex's reply (stdin).
+title_value() {
+    xml_value "(//Video | //Track)[1]/@${1}"
+}
+
+# Remember which Plex title a downloaded file is. The ID alone is not enough: a
+# rebuilt server can give it to another title, which the guid would show.
+# Usage: link_download <file> <type> <ID> <Plex's reply about the title>
+link_download() {
+    local file="$1" type="$2" key="$3" guid
+    guid=$(title_value guid <<< "$4")
+    [[ "$key" =~ ^[0-9]+$ && -n "$guid" && -n "$PLEX_SERVER_ID" ]] || return 1
+
+    record_lines FILE "${file#"${DOWNLOAD_BASE_DIR}"/}" TYPE "$type" \
+        SERVER "$PLEX_SERVER_ID" KEY "$key" GUID "$guid" |
+        save_record "$(record_path "$file" link)"
+}
+
+# Link a file that was downloaded before CLIX did this, now that its title has
+# been opened. A link that still works is left alone, for example when the same
+# movie is also in another library or on another server.
+link_old_download() {
+    local file="$1" type="$2" key="$3" reply="$4"
+    local link old_key details
+    link=$(record_path "$file" link)
+
+    if [[ -f "$link" ]]; then
+        [[ "$(file_get "$link" SERVER)" == "$PLEX_SERVER_ID" ]] || return 0
+        old_key=$(file_get "$link" KEY)
+        if [[ "$old_key" == "$key" ]]; then
+            details="$reply"
+        else
+            details=$(get_title_details "$old_key")
+            (( $? == 1 )) && return 0
+        fi
+        [[ "$(title_value guid <<< "$details")" == "$(file_get "$link" GUID)" ]] && return 0
+    fi
+    link_download "$file" "$type" "$key" "$reply"
+}
+
+# Is this position (in milliseconds) close enough to the end to count as
+# watched? Plex uses 90% unless the server's owner changed it.
+is_near_end() {
+    [[ "$1" =~ ^[0-9]{1,12}$ && "$2" =~ ^[0-9]{1,12}$ ]] || return 1
+    (( 10#$2 > 0 && 10#$1 * 100 >= 10#$2 * 90 ))
+}
+
+# Keep the position Plex has for a linked movie or episode, so it can still be
+# resumed if the server can't be reached next time.
+# Usage: keep_plex_position <file> <ID> <Plex's reply about the title>
+keep_plex_position() {
+    local file="$1" key="$2" reply="$3"
+    local link record type offset
+    link=$(record_path "$file" link)
+    record=$(record_path "$file" position)
+    type=$(file_get "$link" TYPE)
+    [[ "$type" == "movie" || "$type" == "episode" ]] || return 0
+    [[ "$(file_get "$link" SERVER)" == "$PLEX_SERVER_ID" && "$(file_get "$link" KEY)" == "$key" ]] || return 0
+    # One that Plex hasn't been told about yet is newer.
+    [[ "$(file_get "$record" SENT)" == "0" ]] && return 0
+
+    offset=$(title_value viewOffset <<< "$reply")
+    if ! format_time "$offset" > /dev/null; then
+        rm -f "$record"
+        return 0
+    fi
+    {
+        position_info "$file"
+        record_lines POSITION "$offset" LENGTH "$(title_value duration <<< "$reply")" \
+            TIME "$(date +%s)" WATCHED 0 SENT 1
+    } | save_record "$record"
+}
+
+# The part of a position record that says which title it belongs to.
+position_info() {
+    local link
+    link=$(record_path "$1" link)
+    record_lines FILE "$(file_get "$link" FILE)" SERVER "$(file_get "$link" SERVER)" \
+        KEY "$(file_get "$link" KEY)" GUID "$(file_get "$link" GUID)"
+}
+
+# The position CLIX kept for a file, or nothing if there is none to resume.
+kept_position() {
+    local record position
+    record=$(record_path "$1" position)
+    position=$(file_get "$record" POSITION)
+    is_near_end "$position" "$(file_get "$record" LENGTH)" && return 0
+    printf '%s' "$position"
+}
+
+# Tell Plex about everything watched while it couldn't be reached. Only
+# positions for this server and account are sent. Anything that fails is kept
+# for next time.
+send_kept_positions() {
+    [[ "$OFFLINE" == false && -n "$PLEX_ACCOUNT_ID" && -n "$PLEX_SERVER_ID" ]] || return 0
+    local record
+    for record in "$RECORDS_DIR"/*."$PLEX_ACCOUNT_ID".position; do
+        [[ "$(file_get "$record" SENT)" == "0" ]] || continue
+        [[ "$(file_get "$record" SERVER)" == "$PLEX_SERVER_ID" ]] || continue
+        # If the server stopped answering, don't wait again for every file.
+        send_kept_position "$record" || return 0
+    done
+}
+
+# Returns 1 only if the server didn't answer.
+send_kept_position() {
+    local record="$1"
+    local key position length watched_at now reply status last_viewed
+    key=$(file_get "$record" KEY)
+    position=$(file_get "$record" POSITION)
+    length=$(file_get "$record" LENGTH)
+    watched_at=$(file_get "$record" TIME)
+    [[ "$key" =~ ^[0-9]+$ && "$position" =~ ^[0-9]{1,12}$ && "$watched_at" =~ ^[0-9]{1,12}$ ]] || return 0
+
+    reply=$(get_title_details "$key")
+    status=$?
+    (( status == 1 )) && return 1
+    # The title is gone, or the ID now belongs to another one.
+    (( status == 0 )) && [[ "$(title_value guid <<< "$reply")" == "$(file_get "$record" GUID)" ]] || return 0
+
+    # The most recent viewing wins. If the title was watched somewhere else
+    # after this, Plex is right and our position is old.
+    last_viewed=$(title_value lastViewedAt <<< "$reply")
+    [[ -z "$last_viewed" || "$last_viewed" =~ ^[0-9]{1,12}$ ]] || return 0
+    now=$(date +%s)
+    (( 10#$watched_at > now )) && watched_at=$now
+    if (( 10#${last_viewed:-0} > 10#$watched_at )); then
+        rm -f "$record"
+        return 0
+    fi
+
+    # These save straight to the title. A normal playback report would show up
+    # in Now Playing and Tautulli as a stream that isn't happening.
+    local title="key=${key}&identifier=com.plexapp.plugins.library"
+    if [[ "$(file_get "$record" WATCHED)" == "1" ]]; then
+        curl -sf -m 5 -o /dev/null -H @"$(plex_headers)" "${PLEX_URL}/:/scrobble?${title}" || return 1
+    fi
+    if is_near_end "$position" "$length"; then
+        rm -f "$record"
+        return 0
+    fi
+    curl -sf -m 5 -o /dev/null -H @"$(plex_headers)" \
+        "${PLEX_URL}/:/progress?${title}&time=$((10#$position))&state=stopped" || return 1
+
+    {
+        grep -vE '^(WATCHED|SENT)=' "$record"
+        record_lines WATCHED 0 SENT 1
+    } | save_record "$record"
+}
+
+# Forget files that are no longer there. A position Plex hasn't been told about
+# stays until it has been sent.
+remove_old_records() {
+    local record
+    rm -f "$RECORDS_DIR"/tmp.* "$RECORDS_DIR"/*.new
+    for record in "$RECORDS_DIR"/*.link "$RECORDS_DIR"/*.position; do
+        [[ -f "$record" ]] || continue
+        [[ -f "${DOWNLOAD_BASE_DIR}/$(file_get "$record" FILE)" ]] && continue
+        [[ "$(file_get "$record" SENT)" == "0" ]] && continue
+        rm -f "$record"
+    done
+}
+
+# Play a file picked in the Downloads menu, offering to resume it if it has a
+# saved position.
+# Usage: play_download <file> <title>
+play_download() {
+    local file="$1" title="$2"
+    local link key
+    link=$(record_path "$file" link)
+    key=$(file_get "$link" KEY)
+
+    # Without a link there is no telling which title this is, so just play it.
+    if [[ ! "$key" =~ ^[0-9]+$ ]]; then
+        mpv --title="$title" "$file"
+        return
+    fi
+
+    # Use Plex's position if this is the server the file came from and it still
+    # has the title. Otherwise use our own, and don't report to this server.
+    local position reporting="no-report" reply
+    position=$(kept_position "$file")
+    if [[ "$OFFLINE" == false && "$(file_get "$link" SERVER)" == "$PLEX_SERVER_ID" ]]; then
+        send_kept_positions
+        if reply=$(get_title_details "$key") &&
+           [[ "$(title_value guid <<< "$reply")" == "$(file_get "$link" GUID)" ]]; then
+            reporting=""
+            keep_plex_position "$file" "$key" "$reply"
+            # If ours couldn't be sent just now, it is still the newest.
+            if [[ "$(file_get "$(record_path "$file" position)" SENT)" != "0" ]]; then
+                position=$(title_value viewOffset <<< "$reply")
+            fi
+        fi
+    fi
+
+    local start_seconds=0 resume_time action
+    if resume_time=$(format_time "$position"); then
+        action=$(printf '%s\n' "Resume Local File from ${resume_time}" \
+            "Play Local File (from the beginning)" "Cancel" |
+            fzf_menu --reverse --header="Select Action for: $title" --prompt="Choose action > ")
+        case "$action" in
+            "Resume Local File from "*) start_seconds=$((10#$position / 1000)) ;;
+            "Play Local File"*) ;;
+            *) return 0 ;;
+        esac
+    fi
+
+    clear
+    play_media "$key" "$(file_get "$link" TYPE)" "$title" "$start_seconds" "$file" "$reporting"
 }
 
 downloads_menu() {
@@ -1046,7 +1393,7 @@ list_downloaded_movies() {
 
         local movie_file="${filename_map[$chosen_display]}"
 
-        mpv --title="$chosen_display" "${MOVIES_DIR}/${movie_file}"
+        play_download "${MOVIES_DIR}/${movie_file}" "$chosen_display"
         clear
     done
 }
@@ -1158,9 +1505,9 @@ Select Downloaded Episode" --prompt="Search Downloaded Episodes > ")
                     local episode_num="${BASH_REMATCH[2]}"
                     local episode_title="${BASH_REMATCH[3]}"
                     local display_title="${chosen_show_display} - S${season_num}E${episode_num} - ${episode_title}"
-                    mpv --title="$display_title" "${SHOWS_DIR}/${original_show}/${original_season}/${episode_file}"
+                    play_download "${SHOWS_DIR}/${original_show}/${original_season}/${episode_file}" "$display_title"
                 else
-                    mpv --title="$chosen_show_display - $chosen_season_display - $chosen_display" "${SHOWS_DIR}/${original_show}/${original_season}/${episode_file}"
+                    play_download "${SHOWS_DIR}/${original_show}/${original_season}/${episode_file}" "$chosen_show_display - $chosen_season_display - $chosen_display"
                 fi
                 clear
             done
@@ -1268,7 +1615,7 @@ Select Downloaded Track" --prompt="Search Downloaded Tracks > ")
                 fi
 
                 local track_file="${track_map[$chosen_track_display]}"
-                mpv --title="$chosen_artist_display - $chosen_album_display - $chosen_track_display" "${MUSIC_DIR}/${original_artist}/${original_album}/${track_file}"
+                play_download "${MUSIC_DIR}/${original_artist}/${original_album}/${track_file}" "$chosen_artist_display - $chosen_album_display - $chosen_track_display"
                 clear
             done
         done
@@ -1550,14 +1897,17 @@ get_next_episode() {
 }
 
 # Play a title and report it to Plex.
-# Usage: play_media <ID> <type> <title> [start in seconds] [downloaded file]
-# With a downloaded file, mpv opens that instead of streaming from Plex.
+# Usage: play_media <ID> <type> <title> [start in seconds] [downloaded file] [no-report]
+# With a downloaded file, mpv opens that instead of streaming from Plex. With
+# "no-report" nothing is sent to the server. CLIX also keeps the position of a
+# linked movie or episode itself, in case the server can't be reached.
 play_media() {
     local media_key="$1"
     local media_type="$2"
     local title="$3"
     local start_seconds="${4:-0}"
     local local_file="${5:-}"
+    local reporting="${6:-}"
 
     local media_url
     if [[ -n "$local_file" ]]; then
@@ -1583,6 +1933,22 @@ play_media() {
         return 1
     fi
 
+    [[ "$reporting" == "no-report" ]] && can_report=false
+
+    # Songs are left out: Plex only keeps positions for music in some libraries.
+    local position_file="" position_info=""
+    if [[ -n "$local_file" && "$media_type" != "music" &&
+          "$(file_get "$(record_path "$local_file" link)" KEY)" == "$media_key" ]] &&
+       mkdir -p "$RECORDS_DIR"; then
+        position_file=$(record_path "$local_file" position)
+        position_info=$(position_info "$local_file")
+        # Don't lose that it was watched to the end earlier, if Plex hasn't
+        # been told yet.
+        if [[ "$(file_get "$position_file" SENT)" == "0" && "$(file_get "$position_file" WATCHED)" == "1" ]]; then
+            position_info+=$'\n''WATCHED="1"'
+        fi
+    fi
+
     echo "Playing $media_type: $title"
 
     # mpv can be set to remember positions itself. Turn that off here, or it
@@ -1590,7 +1956,7 @@ play_media() {
     local -a mpv_options=(--title="$title" --no-resume-playback)
     (( start_seconds > 0 )) && mpv_options+=(--start="$start_seconds")
 
-    if [[ "$can_report" == false ]]; then
+    if [[ "$can_report" == false && -z "$position_file" ]]; then
         mpv "${mpv_options[@]}" "$media_url"
         clear
         return 0
@@ -1602,22 +1968,24 @@ play_media() {
     prepare_cache_dir
     local timeline_script="${CACHE_DIR}/clix_timeline.lua"
     local mpv_settings="${CACHE_DIR}/.headers_mpv.conf"
-    local timeline_headers
+    local timeline_headers="${CACHE_DIR}/.headers_timeline"
     write_timeline_script "$timeline_script"
-    timeline_headers=$(plex_headers "$PLEX_TOKEN" timeline)
-
-    local header_list
-    header_list=$(paste -sd, "$timeline_headers")
+    [[ "$can_report" == true ]] && plex_headers "$PLEX_TOKEN" timeline > /dev/null
     (
         umask 077
         # Only streaming needs the token to fetch the video.
-        [[ -z "$local_file" ]] && printf 'http-header-fields="%s"\n' "$header_list"
+        [[ -z "$local_file" ]] && printf 'http-header-fields="%s"\n' "$(paste -sd, "$timeline_headers")"
         printf 'script="%s"\n' "$timeline_script"
-        printf 'script-opts="clix-headers=%s,clix-url=%s,clix-key=%s"\n' \
-            "$timeline_headers" "$PLEX_URL" "$media_key"
+        if [[ "$can_report" == true ]]; then
+            printf 'script-opts="clix-headers=%s,clix-url=%s,clix-key=%s"\n' \
+                "$timeline_headers" "$PLEX_URL" "$media_key"
+        fi
     ) > "$mpv_settings"
 
-    mpv --include="$mpv_settings" "${mpv_options[@]}" "$media_url"
+    # Where to keep the position goes in environment variables, because a comma
+    # or quote in the folder's name would break mpv's own script options.
+    CLIX_POSITION_FILE="$position_file" CLIX_POSITION_INFO="$position_info" \
+        mpv --include="$mpv_settings" "${mpv_options[@]}" "$media_url"
 
     rm -f "$mpv_settings" "$timeline_headers"
     clear
@@ -1629,6 +1997,8 @@ play_media() {
 # only logs it, when the player sends "timeline" updates: what is playing,
 # how far in, and whether it is playing, paused or stopped. These updates
 # also save the resume point and mark titles as watched near the end.
+# For a linked download it also keeps the position in a file, for when the
+# server can't be reached.
 write_timeline_script() {
     cat > "$1" << 'LUA'
 -- CLIX: tell Plex what mpv is playing so it shows in Now Playing and Tautulli.
@@ -1637,13 +2007,17 @@ local options = require "mp.options"
 
 local opts = { headers = "", url = "", key = "" }
 options.read_options(opts, "clix")
-if opts.url == "" or opts.key == "" or opts.headers == "" then
+local can_report = opts.url ~= "" and opts.key ~= "" and opts.headers ~= ""
+local position_file = os.getenv("CLIX_POSITION_FILE") or ""
+local position_info = os.getenv("CLIX_POSITION_INFO") or ""
+if not can_report and position_file == "" then
     return
 end
 
 local last_pos = nil
 local last_duration = 0
 local stopped = false
+local watched = position_info:find('WATCHED="1"', 1, true) ~= nil
 
 mp.observe_property("time-pos", "number", function(_, value)
     if value then last_pos = value end
@@ -1652,6 +2026,23 @@ mp.observe_property("duration", "number", function(_, value)
     if value then last_duration = value end
 end)
 
+-- Keep the position in CLIX's own file. "sent" says whether Plex has it too.
+-- The first minute doesn't count, as in Plex, so a quick look at a title won't
+-- replace the position you had.
+local function keep_position(sent)
+    if position_file == "" or last_pos < 60 then return end
+    if last_pos >= last_duration * 0.9 then watched = true end
+
+    local temporary = position_file .. ".new"
+    local file = io.open(temporary, "w")
+    if not file then return end
+    local ok = file:write(position_info, "\n", string.format(
+        'POSITION="%d"\nLENGTH="%d"\nTIME="%d"\nWATCHED="%d"\nSENT="%d"\n',
+        math.floor(last_pos * 1000), math.floor(last_duration * 1000), os.time(),
+        watched and 1 or 0, sent and 1 or 0))
+    if file:close() and ok then os.rename(temporary, position_file) end
+end
+
 local function send(state, wait)
     if stopped then return end
     -- Wait until the file has loaded and mpv knows how long it is and where
@@ -1659,6 +2050,8 @@ local function send(state, wait)
     -- 0:00 would wipe the position saved in Plex.
     if not last_pos or last_duration == 0 then return end
     if state == "stopped" then stopped = true end
+    keep_position(false)
+    if not can_report then return end
 
     local url = string.format(
         "%s/:/timeline?ratingKey=%s&key=%%2Flibrary%%2Fmetadata%%2F%s" ..
@@ -1669,13 +2062,14 @@ local function send(state, wait)
     -- The token is read from the private header file, not passed here.
     local cmd = {
         name = "subprocess",
-        args = { "curl", "-s", "-m", "5", "-o", "/dev/null", "-H", "@" .. opts.headers, url },
+        args = { "curl", "-sf", "-m", "5", "-o", "/dev/null", "-H", "@" .. opts.headers, url },
         playback_only = false,
         capture_stdout = true,
     }
 
     if wait then
-        mp.command_native(cmd)
+        local result = mp.command_native(cmd)
+        if result and result.status == 0 then keep_position(true) end
     else
         mp.command_native_async(cmd, function() end)
     end
@@ -1831,6 +2225,8 @@ download_media() {
         -o "${target_dir}/${safe_filename}" \
         "$media_url"; then
         echo "Download completed successfully!"
+        link_download "${target_dir}/${safe_filename}" "$media_type" "$media_key" "$response" &&
+            keep_plex_position "${target_dir}/${safe_filename}" "$media_key" "$response"
     else
         echo "Download failed!"
         return 1
@@ -1942,6 +2338,8 @@ handle_media() {
     local media_type="$2"
     local title="$3"
 
+    send_kept_positions
+
     local response
     response=$(curl -s -H @"$(plex_headers)" "${PLEX_URL}/library/metadata/${media_key}")
 
@@ -2011,6 +2409,10 @@ handle_media() {
 
     local local_file
     local_file=$(check_local_file "$media_type" "$formatted_title" "$check_path")
+    if [[ -n "$local_file" ]]; then
+        link_old_download "$local_file" "$media_type" "$media_key" "$response"
+        keep_plex_position "$local_file" "$media_key" "$response"
+    fi
 
     local action_prompt="Select Action for: $display_title"
     # Plex only sends a position for titles that were stopped partway. For music
@@ -2360,7 +2762,39 @@ Select Track" "Search Tracks > "; then
     esac
 }
 
+# The menu for when the server can't be reached.
+offline_menu() {
+    local choice status
+    choice=$(printf '%s\n' "Downloads" "Try Again" "Help" "----------" "Quit" |
+        fzf_menu --reverse --header="Can't reach ${PLEX_SERVER_NAME:-your Plex server} | Your downloads still work" \
+            --prompt="Search Menu > ")
+    status=$?
+
+    # ESC quits, as in the main menu.
+    if [[ -z "$choice" ]]; then
+        clear
+        [[ $status -eq 130 ]] && exit 0
+        return
+    fi
+
+    case "$choice" in
+        Downloads) downloads_menu ;;
+        "Try Again")
+            clear
+            # Starting up couldn't ask plex.tv if the sign-in is still valid.
+            [[ "$CREDENTIAL_SOURCE" == "config" ]] && account_token_revoked && sign_in_again
+            check_plex_credentials
+            clear_cache
+            clear
+            ;;
+        Help) display_help ;;
+        Quit) exit 0 ;;
+    esac
+}
+
 main_menu() {
+    send_kept_positions
+
     local choice
     local items="Continue Watching\nMovies\nTV Shows\nMusic\nDownloads\n----------\n"
     if [[ "$CREDENTIAL_SOURCE" == "config" ]]; then
@@ -2482,6 +2916,7 @@ main() {
 
     check_plex_credentials
     create_download_dirs
+    remove_old_records
     clear_cache
 
     clear
@@ -2493,7 +2928,11 @@ main() {
     clear
 
     while true; do
-        main_menu
+        if [[ "$OFFLINE" == true ]]; then
+            offline_menu
+        else
+            main_menu
+        fi
     done
 }
 

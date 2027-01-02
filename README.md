@@ -13,7 +13,7 @@ CLIX is a powerful command-line interface tool that allows you to browse and pla
 - Shows up in Plex's Now Playing and in Tautulli, and saves your resume point and watched status
 - Continue Watching: pick up half-watched movies and episodes where you left off, or go straight to a show's next episode
 - Support for Movies, TV Shows, and Music libraries
-- Download option to allow local playback
+- Download movies, episodes and music, and watch them with no connection to your server. CLIX keeps your place and tells Plex when you are back
 - Fuzzy search functionality for quick media finding
 - Intuitive navigation with keyboard controls
 - Progress tracking with version checking
@@ -146,6 +146,8 @@ Older versions kept a copy of the previous script in a `backups` folder at every
    - Help
    - Quit
 
+   If your server can't be reached, there is a shorter menu with Downloads, Try Again, Help and Quit.
+
 2. Library Selection
    - Select your library
    - If there is only one library of the selected library type it will be auto selected
@@ -165,9 +167,20 @@ Anything with a saved position offers these choices, wherever you open it:
 - **Resume Local File from ...** does the same with your downloaded copy, if you have one
 - **Play from Plex (from the beginning)** and **Play Local File (from the beginning)** start over
 
-All of them save your position to Plex as you watch, so you can switch between streaming and a downloaded copy. They also show up in Now Playing and Tautulli. Files played from the **Downloads** menu start from the beginning and don't save a position.
+All of them save your position to Plex as you watch, so you can switch between streaming and a downloaded copy. They also show up in Now Playing and Tautulli.
+
+The **Downloads** menu offers the same for your downloaded files. A file downloaded before CLIX 1.7.0 starts from the beginning there until you open its title once from Movies, TV Shows or Continue Watching. That is how CLIX learns which title it is.
 
 Plex only keeps positions for music in libraries with **Store track progress** turned on, which is meant for things like audiobooks.
+
+### Watching offline
+
+Download what you want to watch before you go. If CLIX can't reach your server it still opens, and your files play from **Downloads**.
+
+- CLIX keeps your position in movies and episodes on your computer, so you can stop and resume while offline.
+- The next time it connects to your server, it sends the position to Plex. If you watched to the end, the title is marked as watched.
+- The most recent viewing wins. If you watched the same title in another Plex app after you watched it offline, Plex keeps the position from that app and CLIX drops its own.
+- Songs and audiobooks don't keep a position while offline.
 
 ## Updates
 
